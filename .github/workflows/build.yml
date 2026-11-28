@@ -1,0 +1,89 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Configure (macOS, universal)
+        if: runner.os == 'macOS'
+        run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel 4 --target TMDynamicEQ_All
+
+      - name: Version label
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "label=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $art = "build/TMDynamicEQ_artefacts/Release"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$art/VST3/TM Dynamic EQ.vst3" -DestinationPath "dist/TM-DynamicEQ-${{ steps.ver.outputs.label }}-Windows-VST3.zip"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          art="build/TMDynamicEQ_artefacts/Release"
+          mkdir -p dist
+          # ad-hoc sign so the bundles load on Apple Silicon (not notarized)
+          codesign --force --deep -s - "$art/VST3/TM Dynamic EQ.vst3"
+          codesign --force --deep -s - "$art/AU/TM Dynamic EQ.component"
+          ditto -c -k --sequesterRsrc --keepParent "$art/VST3/TM Dynamic EQ.vst3" "dist/TM-DynamicEQ-${{ steps.ver.outputs.label }}-macOS-VST3.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$art/AU/TM Dynamic EQ.component" "dist/TM-DynamicEQ-${{ steps.ver.outputs.label }}-macOS-AU.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TM-DynamicEQ-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
