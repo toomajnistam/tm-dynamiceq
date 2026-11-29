@@ -10,14 +10,8 @@ namespace
 
 ResponseDisplay::ResponseDisplay (TMDynamicEQAudioProcessor& p) : proc (p)
 {
-    window.resize ((size_t) fftSize);
-    for (int i = 0; i < fftSize; ++i)
-        window[(size_t) i] = (float) (0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * i / (fftSize - 1)));
-
-    ring.assign ((size_t) fftSize, 0.0f);
-    fftData.assign ((size_t) fftSize * 2, 0.0f);
-    smooth.assign ((size_t) fftSize / 2 + 1, -120.0f);
-    pullTmp.assign (8192, 0.0f);
+    samples.assign ((size_t) VisualTimeline::maxWindow, 0.0f);
+    fftData.assign ((size_t) VisualTimeline::maxWindow * 4, 0.0f);
 
     selected = juce::jlimit (0, numBands - 1, proc.uiSelectedBand.load());
 }
@@ -99,7 +93,7 @@ std::array<ResponseDisplay::BandView, numBands> ResponseDisplay::readBands() con
         v.gain    = raw (b, pid::gain);
         v.q       = juce::jmax (0.05, raw (b, pid::q));
         v.range   = raw (b, pid::range);
-        v.dyn     = v.enabled ? (double) proc.dynGainDb[(size_t) b].load() : 0.0;
+        v.dyn     = v.enabled ? (double) liveDyn[(size_t) b] : 0.0;
     }
     return out;
 }
@@ -313,51 +307,57 @@ void ResponseDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::Mou
 }
 
 //============================================================================== analyzer
-void ResponseDisplay::updateAnalyzer()
+void ResponseDisplay::updateAnalyzer (const VisualTimeline::Frame& fr)
 {
     const int mode = (int) std::lround (proc.apvts.getRawParameterValue (pid::analyzer)->load());
     if (mode == analyzerOff)
     {
         if (analyzerActive)
-        {
             std::fill (smooth.begin(), smooth.end(), -120.0f);
-            std::fill (ring.begin(), ring.end(), 0.0f);
-        }
         analyzerActive = false;
-        // drain the FIFO so stale data doesn't show when switched back on
-        while (proc.pullAnalyzerSamples (pullTmp.data(), (int) pullTmp.size()) > 0) {}
         return;
     }
+
+    // ~43-46 ms of audio at any rate: 2048 samples up to 48 kHz, 4096 above
+    const double sr = proc.getSampleRateForUi();
+    const int len = sr > 50000.0 ? 4096 : 2048;
+    if (len != winLen)
+    {
+        winLen = len;
+        fftLen = len * 2;
+        window.resize ((size_t) winLen);
+        for (int i = 0; i < winLen; ++i)
+            window[(size_t) i] = (float) (0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * i / (winLen - 1)));
+        smooth.assign ((size_t) fftLen / 2 + 1, -120.0f);
+    }
+    if (! analyzerActive)
+        std::fill (smooth.begin(), smooth.end(), -120.0f);
     analyzerActive = true;
 
-    for (;;)
+    // the newest winLen samples that are audible now (overlapping frame to frame)
+    if (! proc.getVisualFeed().readAnalyzer (fr.pos, samples.data(), winLen))
+        std::fill (samples.begin(), samples.begin() + winLen, 0.0f);
+
+    for (int i = 0; i < winLen; ++i)
+        fftData[(size_t) i] = samples[(size_t) i] * window[(size_t) i];
+    std::fill (fftData.begin() + winLen, fftData.begin() + fftLen * 2, 0.0f);
+
+    (fftLen == 8192 ? fft13 : fft12).performFrequencyOnlyForwardTransform (fftData.data(), true);
+
+    // instant rise, fall in dB per second (independent of the frame rate)
+    const float fall = analyzerFallDbPerSec * (float) juce::jlimit (0.0, 0.1, fr.dtSec);
+    const float norm = 4.0f / (float) winLen; // Hann: sine peak -> 0 dBFS
+    for (int i = 0; i <= fftLen / 2; ++i)
     {
-        const int n = proc.pullAnalyzerSamples (pullTmp.data(), (int) pullTmp.size());
-        if (n <= 0)
-            break;
-        for (int i = 0; i < n; ++i)
-        {
-            ring[(size_t) ringPos] = pullTmp[(size_t) i];
-            ringPos = (ringPos + 1) & (fftSize - 1);
-        }
-    }
-
-    for (int i = 0; i < fftSize; ++i)
-        fftData[(size_t) i] = ring[(size_t) ((ringPos + i) & (fftSize - 1))] * window[(size_t) i];
-    std::fill (fftData.begin() + fftSize, fftData.end(), 0.0f);
-
-    fft.performFrequencyOnlyForwardTransform (fftData.data(), true);
-
-    for (int i = 0; i <= fftSize / 2; ++i)
-    {
-        const float adb = 20.0f * std::log10 (fftData[(size_t) i] * 4.0f / (float) fftSize + 0.0000001f);
-        smooth[(size_t) i] = juce::jmax (adb, smooth[(size_t) i] - 1.2f); // fast rise, smooth fall
+        const float adb = 20.0f * std::log10 (fftData[(size_t) i] * norm + 0.0000001f);
+        smooth[(size_t) i] = juce::jmax (adb, smooth[(size_t) i] - fall);
     }
 }
 
-void ResponseDisplay::tick()
+void ResponseDisplay::tick (const VisualTimeline::Frame& fr)
 {
-    updateAnalyzer();
+    liveDyn = fr.dyn;
+    updateAnalyzer (fr);
     repaint();
 }
 
@@ -512,14 +512,16 @@ void ResponseDisplay::drawGrid (juce::Graphics& g)
 void ResponseDisplay::drawSpectrum (juce::Graphics& g)
 {
     const double sr = proc.getSampleRateForUi();
-    const int half = fftSize / 2;
+    const int half = fftLen / 2;
+    if (half <= 0 || smooth.size() < (size_t) half + 1)
+        return;
     juce::Path fill, line;
     bool first = true;
 
     for (float x = plot.getX(); x <= plot.getRight(); x += 1.0f)
     {
-        const double b0 = xToFreq (x) * fftSize / sr;
-        const double b1 = xToFreq (x + 1.0f) * fftSize / sr;
+        const double b0 = xToFreq (x) * fftLen / sr;
+        const double b1 = xToFreq (x + 1.0f) * fftLen / sr;
         float aval;
         if (b1 - b0 < 1.0)
         {

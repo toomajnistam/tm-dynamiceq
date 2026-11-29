@@ -19,6 +19,7 @@ public:
     void tick();
     void selectBand (int b);
     ResponseDisplay& getDisplay() { return display; }
+    VisualTimeline& getTimeline() { return timeline; }
 
 private:
     void addBandFromUi();
@@ -32,6 +33,7 @@ private:
     int band = 0;
     int lastMode = -1;
 
+    VisualTimeline timeline; // playback-aligned view of the audio feed
     ResponseDisplay display;
     IconButton undoButton { false }, redoButton { true };
     SegmentedControl analyzerSeg { { "Off", "Post", "Pre" } };
@@ -66,14 +68,19 @@ public:
     void resized() override;
 
     /** One UI frame (meters, analyzer, repaint). Public so the snapshot tool can drive it. */
-    void tick() { view.tick(); }
+    void tick() { lastTickMs = juce::Time::getMillisecondCounterHiRes(); view.tick(); }
     tmdeq::MainView& getView() { return view; }
 
 private:
-    void timerCallback() override { tick(); }
+    // Frames are driven by the display's vblank (smooth, ~60 Hz; throttled on faster screens).
+    // The 60 Hz timer only takes over when no vblank arrives (e.g. a hidden / unsupported window).
+    void timerCallback() override;
+    void onVBlank();
 
     TMLookAndFeel lnf;          // declared before view: destroyed after it
     tmdeq::MainView view;
+    double lastTickMs = 0.0, lastVBlankMs = 0.0;
+    juce::VBlankAttachment vblank { this, [this] { onVBlank(); } };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TMDynamicEQAudioProcessorEditor)
 };

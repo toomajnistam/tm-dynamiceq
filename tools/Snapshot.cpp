@@ -123,6 +123,11 @@ int runSelfTest()
         const double db = gainAt (p, 1000.0, 1.5);
         check (std::abs (db + 9.0) < 0.5, "dynamic cut limited by range (-9 dB)", db);
         check (std::abs (p.dynGainDb[1].load() + 9.0f) < 0.01f, "exposed dyn gain = -9 dB", p.dynGainDb[1].load());
+        VisualFeed::Snapshot s;
+        auto& feed = p.getVisualFeed();
+        const bool ok = feed.readSnapshot (feed.getSnapshotsWritten() - 1, s);
+        check (ok && std::abs (s.dyn[1] + 9.0f) < 0.01f && s.det[1] > -40.0f, "visual feed snapshot carries dyn gain -9 dB", s.dyn[1]);
+        check (feed.getProduced() == (juce::int64) ((int) (1.5 * sr / block) * block), "feed sample counter = samples processed", (double) feed.getProduced());
     }
     {
         // unused band with gain set must not be processed
@@ -209,6 +214,207 @@ int runSelfTest()
         const double db = gainAt (b, 2000.0);
         check (std::abs (db - 6.0) < 0.15, "v0.1.0 state sounds the same (+6 dB bell at 2 kHz)", db);
     }
+    //============================================================================== visual sync
+    {
+        // snapshot ring: ordering across wrap-around, overwritten slots refused, binary search
+        auto feed = std::make_unique<VisualFeed>();
+        const int total = VisualFeed::snapshotCapacity * 3 + 17;
+        for (int i = 0; i < total; ++i)
+        {
+            VisualFeed::Snapshot s;
+            s.endPos = (juce::int64) (i + 1) * 256;
+            s.length = 256;
+            s.dyn[0] = (float) i;
+            feed->pushSnapshot (s);
+        }
+        bool ordered = true;
+        juce::int64 prev = -1, count = 0;
+        for (auto idx = feed->getOldestReadableSnapshot(); idx < feed->getSnapshotsWritten(); ++idx)
+        {
+            VisualFeed::Snapshot s;
+            if (! feed->readSnapshot (idx, s)) { ordered = false; break; }
+            ordered = ordered && s.endPos > prev && s.endPos == (idx + 1) * 256 && (int) s.dyn[0] == (int) idx;
+            prev = s.endPos;
+            ++count;
+        }
+        check (ordered && count == VisualFeed::snapshotCapacity - VisualFeed::snapshotSafety,
+               "snapshot FIFO: in order, tagged, across wrap-around", (double) count);
+        VisualFeed::Snapshot s;
+        check (! feed->readSnapshot (5, s) && ! feed->readSnapshot (total, s), "snapshot FIFO: overwritten / unwritten slots are refused", 0.0);
+        const auto at = feed->findSnapshotAtOrBefore ((juce::int64) (total - 100) * 256 + 255, s);
+        check (at == total - 101 && s.endPos == (juce::int64) (total - 100) * 256, "snapshot lookup by sample position", (double) at);
+    }
+    {
+        // analyzer ring: absolute-position reads, overwritten windows refused
+        auto feed = std::make_unique<VisualFeed>();
+        const juce::int64 n = VisualFeed::analyzerCapacity + 123457;
+        for (juce::int64 i = 0; i < n; ++i)
+            feed->writeAnalyzer (i, (float) (i % 100000));
+        feed->publish (n);
+        std::vector<float> w (2048);
+        const bool ok = feed->readAnalyzer (n - 5000, w.data(), 2048);
+        bool exact = ok;
+        for (int i = 0; i < 2048; ++i)
+            exact = exact && juce::exactlyEqual (w[(size_t) i], (float) ((n - 5000 - 2048 + i) % 100000));
+        check (exact, "analyzer ring: window ending at a given sample position", (double) ok);
+        check (! feed->readAnalyzer (n - VisualFeed::analyzerCapacity + 100, w.data(), 2048), "analyzer ring: overwritten window refused", 0.0);
+    }
+    {
+        // transport tagging: project position per chunk, stop = discontinuity, loop != discontinuity,
+        // and mapping the host timeline back onto the rendered stream (REAPER mode)
+        struct FakePlayHead : juce::AudioPlayHead
+        {
+            bool playing = false;
+            juce::int64 time = 0;
+            juce::Optional<PositionInfo> getPosition() const override
+            {
+                PositionInfo pi;
+                pi.setIsPlaying (playing);
+                pi.setTimeInSamples (time);
+                return pi;
+            }
+        } ph;
+
+        TMDynamicEQAudioProcessor p;
+        p.setPlayHead (&ph);
+        prepare (p);
+        auto& feed = p.getVisualFeed();
+        juce::AudioBuffer<float> buf (2, block);
+        juce::MidiBuffer midi;
+        auto run = [&] (int blocks, bool playing)
+        {
+            for (int i = 0; i < blocks; ++i)
+            {
+                buf.clear();
+                ph.playing = playing;
+                p.processBlock (buf, midi);
+                if (playing)
+                    ph.time += block;
+            }
+        };
+        run (10, false);
+        const auto d0 = feed.getDiscontinuityCount();
+        ph.time = 48000 * 10; // play from 10 s
+        run (100, true);
+        check (feed.getDiscontinuityCount() == d0, "play start / playing is not a resync point", (double) feed.getDiscontinuityCount());
+
+        double mapped = 0.0;
+        const juce::int64 playStartPos = 10 * block;
+        const bool found = mapTimelineToFeed (feed, 48000.0 * 10 + 1000.0, (double) feed.getProduced(), 0, mapped);
+        check (found && std::abs (mapped - (double) (playStartPos + 1000)) < 0.5, "host timeline position maps to the rendered sample", mapped);
+
+        ph.time = 48000 * 10; // loop back
+        run (20, true);
+        check (feed.getDiscontinuityCount() == d0, "loop / seek while playing keeps the stream (no resync)", (double) feed.getDiscontinuityCount());
+        // after the loop the same timeline position exists twice: the hint picks the right one
+        const auto loopStart = playStartPos + 100 * block;
+        mapTimelineToFeed (feed, 48000.0 * 10 + 1000.0, (double) loopStart + 900.0, 0, mapped);
+        check (std::abs (mapped - (double) (loopStart + 1000)) < 0.5, "timeline mapping picks the loop pass nearest the estimate", mapped);
+
+        const auto stopPos = feed.getProduced();
+        run (5, false);
+        check (feed.getDiscontinuityCount() == d0 + 1 && feed.getDiscontinuityPos() == stopPos, "transport stop marks a discontinuity at the stop sample",
+               (double) feed.getDiscontinuityPos());
+        p.setPlayHead (nullptr);
+    }
+
+    // Simulated host + UI: REAPER-style anticipative rendering (200 ms ahead, in bursts of 4 blocks),
+    // live (stopped transport) before and after, a UI stall. "audible" = sample heard at time t.
+    auto simulate = [&] (double aheadSec, bool stallUi, const char* label)
+    {
+        PlaybackPacer pacer;
+        VisualFeed::Snapshot dummy; juce::ignoreUnused (dummy);
+        const double T = block / sr * 1000.0; // block period, ms
+        const double t0 = 2000.0, t1 = 8000.0, tEnd = 11000.0;
+        juce::int64 produced = 0, playStartPos = 0, stopPos = 0;
+        juce::uint32 disc = 1; // prepareToPlay
+        juce::int64 discPos = 0; double discMs = 0.0;
+        double nextLiveMs = T, nextUi = 0.0;
+        double maxErrPlay = 0.0, maxErrLive = 0.0, maxAheadOfAudible = -1e9, sumNaive = 0.0;
+        int nPlay = 0;
+        const auto ahead = (juce::int64) (aheadSec * sr);
+
+        for (double t = 0.0; t < tEnd; t += 0.25)
+        {
+            const bool playing = t >= t0 && t < t1;
+            double audible;
+            if (t < t0)       audible = t * 0.001 * sr - block;
+            else if (playing) audible = (double) playStartPos + (t - t0) * 0.001 * sr - block;
+            else              audible = (double) stopPos + (t - t1) * 0.001 * sr - block;
+
+            // ---- host / audio thread ----
+            if (playing)
+            {
+                if (playStartPos == 0) { playStartPos = produced; audible = (double) playStartPos - block; }
+                while ((double) produced - audible < (double) (ahead - 4 * block))
+                    produced += 4 * block; // burst of 4 blocks, rendered (almost) instantly
+            }
+            else if (t >= t1 && stopPos == 0)
+            {
+                stopPos = produced; // ahead-rendered audio is discarded by the host
+                ++disc; discPos = produced; discMs = t;
+                nextLiveMs = t + T;
+                audible = (double) stopPos - block;
+            }
+            else if (t >= nextLiveMs)
+            {
+                produced += block; // live: one block per block period
+                nextLiveMs += T;
+            }
+
+            // ---- UI at 60 Hz ----
+            if (t >= nextUi)
+            {
+                nextUi += 1000.0 / 60.0;
+                if (stallUi && t > 5000.0 && t < 5400.0)
+                    continue;
+                PlaybackPacer::Input in;
+                in.nowMs = t; in.produced = produced; in.sampleRate = sr;
+                in.discCount = disc; in.discPos = discPos; in.discMs = discMs;
+                in.transport = playing ? 1 : 0; in.blockSize = block;
+                in.maxBacklog = (juce::int64) (1.5 * sr);
+                const double d = pacer.update (in);
+                const double err = d - audible;
+                if (t > 300.0 && (t < t0 || t > t1 + 60.0))
+                    maxErrLive = juce::jmax (maxErrLive, std::abs (err));
+                if (playing && t > t0 + 60.0)
+                {
+                    maxErrPlay = juce::jmax (maxErrPlay, std::abs (err));
+                    maxAheadOfAudible = juce::jmax (maxAheadOfAudible, err);
+                    sumNaive += (double) produced - audible;
+                    ++nPlay;
+                }
+            }
+        }
+        const double ms = 1000.0 / sr;
+        std::printf ("       %s: max |display-audible| playing %.1f ms (ahead max %.1f ms), live %.1f ms; v0.2.0 would show %.0f ms early\n",
+                     label, maxErrPlay * ms, maxAheadOfAudible * ms, maxErrLive * ms, sumNaive / juce::jmax (1, nPlay) * ms);
+        return std::array<double, 3> { maxErrPlay * ms, maxAheadOfAudible * ms, maxErrLive * ms };
+    };
+    {
+        const auto r = simulate (0.2, false, "200 ms render-ahead");
+        check (r[0] < 25.0 && r[1] < 11.0, "pacer: anticipative bursts (200 ms) shown in real time, never more than 1 block ahead", r[0]);
+        check (r[2] < 25.0, "pacer: live / after stop follows within ~1 block + 1 frame", r[2]);
+        const auto r2 = simulate (0.5, true, "500 ms render-ahead + 400 ms UI stall");
+        check (r2[0] < 25.0 && r2[1] < 11.0, "pacer: 500 ms render-ahead and a UI stall stay aligned", r2[0]);
+    }
+    {
+        // lagging estimate (e.g. a burst of audio that was never going to be played) is caught up
+        PlaybackPacer pacer;
+        PlaybackPacer::Input in;
+        in.sampleRate = sr; in.transport = 0; in.blockSize = block; in.maxBacklog = (juce::int64) (1.5 * sr);
+        in.produced = 0; in.nowMs = 0.0;
+        pacer.update (in);
+        in.produced = (juce::int64) (0.9 * sr); // 0.9 s rendered at once while stopped
+        double lag = 0.0;
+        for (double t = 16.0; t <= 5000.0; t += 1000.0 / 60.0)
+        {
+            in.nowMs = t;
+            in.produced = (juce::int64) (0.9 * sr) + (juce::int64) (t * 0.001 * sr);
+            lag = (double) in.produced - pacer.update (in);
+        }
+        check (lag / sr * 1000.0 < 30.0, "pacer: excess backlog with stopped transport is caught up (ms left)", lag / sr * 1000.0);
+    }
     std::printf ("%s\n", failures == 0 ? "ALL PASSED" : "FAILURES");
     return failures == 0 ? 0 : 1;
 }
@@ -249,6 +455,7 @@ int main (int argc, char** argv)
 
     editor->setSize (juce::roundToInt (1100 * scale), juce::roundToInt (620 * scale));
     editor->getView().selectBand (added);
+    editor->getView().getTimeline().setOfflineMode (3.0 * block / sr); // ticked every 3 blocks below
     editor->getView().getDisplay().previewNodeReadout (added, true); // drag readout + guide
 
     // pink-ish noise + a low tone + a 300 Hz tone

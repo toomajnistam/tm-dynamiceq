@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 # Must be set before project() to take effect.
 set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13" CACHE STRING "Minimum macOS version")
 
-project(TMDynamicEQ VERSION 0.2.0 LANGUAGES C CXX)
+project(TMDynamicEQ VERSION 0.2.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,6 +39,8 @@ set(TMDEQ_SOURCES
     Source/LookAndFeel.cpp
     Source/Components.cpp
     Source/ResponseDisplay.cpp
+    Source/VisualSync.cpp
+    Source/ReaperHost.cpp
     Source/PluginEditor.cpp
 )
 

@@ -379,17 +379,22 @@ float StereoMeter::dbToPos (float db)
     return juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 66.0f); // -60..+6 dB
 }
 
-void StereoMeter::setLevels (float linL, float linR)
+void StereoMeter::setLevels (float linL, float linR, double dtSec)
 {
+    const float dt = (float) juce::jlimit (0.0, 0.25, dtSec);
     const float in[2] { linL, linR };
+    bool changed = false;
     for (int c = 0; c < 2; ++c)
     {
+        const float oldLevel = levelDb[c], oldHold = holdDb[c];
         const float db = juce::Decibels::gainToDecibels (in[c], -100.0f);
-        levelDb[c] = juce::jmax (db, levelDb[c] - 1.6f); // ~48 dB/s fall at 30 fps
-        if (db >= holdDb[c]) { holdDb[c] = db; holdFrames[c] = 45; }
-        else if (--holdFrames[c] <= 0) holdDb[c] = juce::jmax (levelDb[c], holdDb[c] - 1.0f);
+        levelDb[c] = juce::jmax (db, levelDb[c] - fallDbPerSec * dt);
+        if (db >= holdDb[c]) { holdDb[c] = db; holdLeft[c] = holdSeconds; }
+        else if ((holdLeft[c] -= dt) <= 0.0f) holdDb[c] = juce::jmax (levelDb[c], holdDb[c] - holdFallDbPerSec * dt);
+        changed = changed || std::abs (oldLevel - levelDb[c]) > 0.01f || std::abs (oldHold - holdDb[c]) > 0.01f;
     }
-    repaint();
+    if (changed)
+        repaint();
 }
 
 void StereoMeter::paint (juce::Graphics& g)

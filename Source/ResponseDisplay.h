@@ -3,13 +3,15 @@
 #include <juce_dsp/juce_dsp.h>
 #include "PluginProcessor.h"
 #include "LookAndFeel.h"
+#include "VisualSync.h"
 
 namespace tmdeq
 {
 /**
     Frequency-response display: log grid 20 Hz - 20 kHz, +-24 dB curve scale,
-    spectrum analyzer (FFT 4096, Hann, 0..-90 dBFS), static + live (dynamic) EQ curves
-    and draggable band nodes.
+    spectrum analyzer (Hann window of 2048 samples, 4096 above 50 kHz, zero-padded x2,
+    0..-90 dBFS, instant rise, dB/s fall), static + live (dynamic) EQ curves and draggable
+    band nodes. Spectrum and live gain come from the playback-aligned VisualTimeline frame.
 
     Mouse: drag node = freq/gain (shift = fine), wheel = Q, double-click node = bypass,
     click = select, right-click node = menu (Bypass / Remove), double-click empty area = add band.
@@ -20,8 +22,11 @@ class ResponseDisplay : public juce::Component
 public:
     explicit ResponseDisplay (TMDynamicEQAudioProcessor&);
 
-    /** Call from the editor timer (30 Hz): pulls analyzer data and repaints. */
-    void tick();
+    /** Call once per UI frame (~60 Hz) with the time-aligned frame: updates the analyzer
+        from the audio ending at frame.pos, takes the live gains, repaints. */
+    void tick (const VisualTimeline::Frame&);
+
+    static constexpr float analyzerFallDbPerSec = 70.0f;
 
     void setSelectedBand (int b);
     std::function<void (int)> onBandSelected;
@@ -71,14 +76,13 @@ private:
 
     static double responseDb (double f, int type, double fc, double q, double gainDb, double sr);
 
-    // analyzer
-    static constexpr int fftOrder = 12;
-    static constexpr int fftSize = 1 << fftOrder; // 4096
-    juce::dsp::FFT fft { fftOrder };
-    std::vector<float> window, ring, fftData, smooth, pullTmp;
-    int ringPos = 0;
+    // analyzer: window of winLen samples, zero-padded to fftLen = 2 * winLen
+    juce::dsp::FFT fft12 { 12 }, fft13 { 13 };
+    std::vector<float> window, samples, fftData, smooth;
+    int winLen = 0, fftLen = 0;
     bool analyzerActive = false;
-    void updateAnalyzer();
+    std::array<float, numBands> liveDyn {};
+    void updateAnalyzer (const VisualTimeline::Frame&);
 
     void drawGrid (juce::Graphics&);
     void drawSpectrum (juce::Graphics&);

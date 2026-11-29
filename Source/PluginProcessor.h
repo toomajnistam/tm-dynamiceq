@@ -2,6 +2,8 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Parameters.h"
+#include "VisualFeed.h"
+#include "ReaperHost.h"
 
 #include <array>
 #include <atomic>
@@ -46,15 +48,17 @@ public:
     juce::UndoManager undoManager;            // must be declared before apvts
     juce::AudioProcessorValueTreeState apvts;
 
-    /** Current dynamic gain per band in dB (negative = cut). Written by the audio thread. */
+    /** Latest dynamic gain per band in dB (negative = cut), as of the last rendered block.
+        (The editor uses the time-aligned feed below instead; kept for tests / diagnostics.) */
     std::array<std::atomic<float>, tmdeq::numBands> dynGainDb;
-    /** Detector (sidechain envelope) level per band in dBFS. */
+    /** Latest detector (sidechain envelope) level per band in dBFS. */
     std::array<std::atomic<float>, tmdeq::numBands> detLevelDb;
-    /** Output peak (linear) since the UI last read it; UI uses exchange(0). */
-    std::array<std::atomic<float>, 2> outPeak;
 
-    /** Pull analyzer samples (mono) pushed by the audio thread. Message thread only. */
-    int pullAnalyzerSamples (float* dest, int maxNum);
+    /** Sample-position tagged analyzer + meter data for playback-aligned visuals. */
+    tmdeq::VisualFeed& getVisualFeed() noexcept { return visualFeed; }
+    /** REAPER audible-position bridge (VST3 in REAPER only). Message thread. */
+    const tmdeq::ReaperHostBridge& getReaperBridge() const noexcept { return reaperBridge; }
+    juce::VST3ClientExtensions* getVST3ClientExtensions() override { return &reaperBridge; }
 
     double getSampleRateForUi() const { return uiSampleRate.load(); }
 
@@ -110,11 +114,20 @@ private:
     double sampleRate = 44100.0;
     std::atomic<double> uiSampleRate { 44100.0 };
 
-    // analyzer FIFO (audio -> UI), lock-free single producer / single consumer
-    static constexpr int analyzerFifoSize = 1 << 15;
-    juce::AbstractFifo analyzerFifo { analyzerFifoSize };
-    std::vector<float> analyzerBuffer;
-    void pushAnalyzer (const float* data, int num);
+    // audio -> UI visual feed (lock-free), see VisualFeed.h
+    static constexpr int visualChunk = 256;
+    tmdeq::VisualFeed visualFeed;
+    tmdeq::ReaperHostBridge reaperBridge;
+    juce::int64 feedPos = 0;                     // audio thread: absolute position of the next sample
+    int chunkCount = 0, chunkFlags = 0;
+    float chunkPeak[2] {};
+    double chunkProj = -1.0;
+    std::array<double, tmdeq::numBands> dynNow {}; // current dynamic gain per band (dB)
+    std::array<bool, tmdeq::numBands> bandOn {};
+    bool lastPlaying = false;
+    double expectedProj = -1.0;
+    std::atomic<bool> needsResync { true };
+    void emitChunk();
     void setParamFromUi (const juce::String& id, float value);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TMDynamicEQAudioProcessor)

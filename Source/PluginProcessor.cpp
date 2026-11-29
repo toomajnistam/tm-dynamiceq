@@ -33,10 +33,6 @@ TMDynamicEQAudioProcessor::TMDynamicEQAudioProcessor()
     outGainParam  = apvts.getRawParameterValue (pid::outGain);
     analyzerParam = apvts.getRawParameterValue (pid::analyzer);
 
-    outPeak[0].store (0.0f);
-    outPeak[1].store (0.0f);
-
-    analyzerBuffer.resize ((size_t) analyzerFifoSize, 0.0f);
 }
 
 const juce::String TMDynamicEQAudioProcessor::getName() const
@@ -78,30 +74,32 @@ void TMDynamicEQAudioProcessor::prepareToPlay (double sr, int)
     }
     outSm.reset (sampleRate, smoothSeconds);
     outSm.setCurrentAndTargetValue (std::pow (10.0, (double) outGainParam->load() / 20.0));
+    dynNow.fill (0.0);
 
-    analyzerFifo.reset();
+    // the feed's sample counter keeps running; the UI resyncs at the next block
+    needsResync.store (true);
 }
 
-void TMDynamicEQAudioProcessor::pushAnalyzer (const float* data, int num)
+// Publishes one visual snapshot for the samples since the last one (audio thread).
+void TMDynamicEQAudioProcessor::emitChunk()
 {
-    const auto scope = analyzerFifo.write (num); // drops what doesn't fit (UI not reading)
-    if (scope.blockSize1 > 0)
-        std::copy (data, data + scope.blockSize1, analyzerBuffer.begin() + scope.startIndex1);
-    if (scope.blockSize2 > 0)
-        std::copy (data + scope.blockSize1, data + scope.blockSize1 + scope.blockSize2,
-                   analyzerBuffer.begin() + scope.startIndex2);
-}
+    tmdeq::VisualFeed::Snapshot s;
+    s.endPos = feedPos;
+    s.length = chunkCount;
+    s.flags = chunkFlags;
+    s.projPos = chunkProj;
+    for (int b = 0; b < numBands; ++b)
+    {
+        const auto i = (size_t) b;
+        s.dyn[i] = bandOn[i] ? (float) dynNow[i] : 0.0f;
+        s.det[i] = bandOn[i] ? (float) (20.0 * std::log10 (state[i].env + 0.000000001)) : -180.0f;
+    }
+    s.peak = { chunkPeak[0], chunkPeak[1] };
+    visualFeed.pushSnapshot (s);
+    visualFeed.publish (feedPos);
 
-int TMDynamicEQAudioProcessor::pullAnalyzerSamples (float* dest, int maxNum)
-{
-    const auto scope = analyzerFifo.read (juce::jmin (maxNum, analyzerFifo.getNumReady()));
-    if (scope.blockSize1 > 0)
-        std::copy (analyzerBuffer.begin() + scope.startIndex1,
-                   analyzerBuffer.begin() + scope.startIndex1 + scope.blockSize1, dest);
-    if (scope.blockSize2 > 0)
-        std::copy (analyzerBuffer.begin() + scope.startIndex2,
-                   analyzerBuffer.begin() + scope.startIndex2 + scope.blockSize2, dest + scope.blockSize1);
-    return scope.blockSize1 + scope.blockSize2;
+    chunkCount = 0;
+    chunkPeak[0] = chunkPeak[1] = 0.0f;
 }
 
 void TMDynamicEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
@@ -118,6 +116,38 @@ void TMDynamicEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     const int nch = juce::jmin (numOut, buffer.getNumChannels());
     if (nch == 0 || n == 0)
         return;
+
+    // ---- transport (for playback-aligned visuals; never affects the audio) ----
+    bool playing = false, hasTransport = false;
+    double blockProj = -1.0;
+    if (auto* ph = getPlayHead())
+        if (const auto pos = ph->getPosition())
+        {
+            hasTransport = true;
+            playing = pos->getIsPlaying() || pos->getIsRecording();
+            if (const auto t = pos->getTimeInSamples())
+                blockProj = (double) *t;
+        }
+
+    const bool jumped = playing && blockProj >= 0.0 && expectedProj >= 0.0
+                        && std::abs (blockProj - expectedProj) > 2.0 * n + 2048.0;
+    const bool stopped = lastPlaying && ! playing;
+    const bool reset = needsResync.exchange (false);
+    if (playing != lastPlaying || jumped || reset)
+    {
+        if (chunkCount > 0)
+            emitChunk(); // chunks never straddle a transport change
+        // Rendered-ahead audio is thrown away by the host on stop, so the UI restarts from here.
+        // (A loop / seek while playing is *not* a resync point: with anticipative processing
+        // the audio before it is still going to be heard.)
+        if (stopped || reset)
+            visualFeed.markDiscontinuity (feedPos, juce::Time::getMillisecondCounterHiRes());
+    }
+    lastPlaying = playing;
+    expectedProj = playing && blockProj >= 0.0 ? blockProj + n : -1.0;
+    visualFeed.setBlockSize (n);
+    const int feedFlags = (playing ? tmdeq::VisualFeed::flagPlaying : 0)
+                        | (hasTransport ? tmdeq::VisualFeed::flagHasTransport : 0);
 
     float* chL = buffer.getWritePointer (0);
     float* chR = nch > 1 ? buffer.getWritePointer (1) : nullptr;
@@ -156,16 +186,12 @@ void TMDynamicEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
             gainSm[i].setCurrentAndTargetValue (gainSm[i].getTargetValue());
         }
         wasActive[i] = k.en;
+        bandOn[i] = k.en;
     }
     outSm.setTargetValue (std::pow (10.0, (double) outGainParam->load() / 20.0));
     const int anMode = (int) std::lround (analyzerParam->load());
 
-    std::array<double, numBands> dyn {};
-    float peakL = 0.0f, peakR = 0.0f;
-
-    constexpr int anaChunk = 256;
-    float anaTmp[anaChunk];
-    int anaCount = 0;
+    auto& dyn = dynNow;
 
     for (int s = 0; s < n; ++s)
     {
@@ -276,22 +302,20 @@ void TMDynamicEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         if (stereo)
             chR[s] = (float) oR;
 
-        peakL = juce::jmax (peakL, (float) std::abs (oL));
-        peakR = juce::jmax (peakR, (float) std::abs (oR));
-
-        if (anMode != analyzerOff)
+        // ---- visual feed: analyzer sample + per-chunk meter snapshot ----
+        if (chunkCount == 0)
         {
-            anaTmp[anaCount++] = (float) (anMode == analyzerPre ? det : 0.5 * (oL + oR));
-            if (anaCount == anaChunk)
-            {
-                pushAnalyzer (anaTmp, anaCount);
-                anaCount = 0;
-            }
+            chunkFlags = feedFlags;
+            chunkProj = playing && blockProj >= 0.0 ? blockProj + s : -1.0;
         }
+        chunkPeak[0] = juce::jmax (chunkPeak[0], (float) std::abs (oL));
+        chunkPeak[1] = juce::jmax (chunkPeak[1], (float) std::abs (oR));
+        visualFeed.writeAnalyzer (feedPos++, (float) (anMode == analyzerPre ? det : 0.5 * (oL + oR)));
+        if (++chunkCount == visualChunk)
+            emitChunk();
     }
 
-    if (anaCount > 0)
-        pushAnalyzer (anaTmp, anaCount);
+    visualFeed.publish (feedPos);
 
     for (int b = 0; b < numBands; ++b)
     {
@@ -299,9 +323,6 @@ void TMDynamicEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         dynGainDb[i].store ((float) dyn[i]);
         detLevelDb[i].store (bp[i].en ? (float) (20.0 * std::log10 (state[i].env + 0.000000001)) : -180.0f);
     }
-
-    outPeak[0].store (juce::jmax (outPeak[0].load(), peakL));
-    outPeak[1].store (juce::jmax (outPeak[1].load(), peakR));
 }
 
 void TMDynamicEQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)

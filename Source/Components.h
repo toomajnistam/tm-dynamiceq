@@ -138,14 +138,17 @@ private:
 class StereoMeter : public juce::Component
 {
 public:
-    void setLevels (float linL, float linR);
+    /** Peak levels (linear) since the last call, dtSec = time since the last call. */
+    void setLevels (float linL, float linR, double dtSec);
     void paint (juce::Graphics&) override;
     static float dbToPos (float db);
+
+    static constexpr float fallDbPerSec = 48.0f, holdSeconds = 1.5f, holdFallDbPerSec = 30.0f;
 
 private:
     float levelDb[2] { -100.0f, -100.0f };
     float holdDb[2] { -100.0f, -100.0f };
-    int holdFrames[2] { 0, 0 };
+    float holdLeft[2] { 0.0f, 0.0f };
 };
 
 } // namespace tmdeq

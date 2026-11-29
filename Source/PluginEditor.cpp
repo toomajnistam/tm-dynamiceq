@@ -25,7 +25,7 @@ namespace
 }
 
 MainView::MainView (TMDynamicEQAudioProcessor& p)
-    : proc (p), apvts (p.apvts), display (p), pills (p.apvts)
+    : proc (p), apvts (p.apvts), timeline (p), display (p), pills (p.apvts)
 {
     addAndMakeVisible (display);
     display.onBandSelected = [this] (int b) { selectBand (b); };
@@ -173,16 +173,18 @@ void MainView::selectBand (int b)
 
 void MainView::tick()
 {
-    display.tick();
+    // everything below shows the audio that is being heard now (see VisualSync.h)
+    const auto& fr = timeline.update();
+    display.tick (fr);
 
     const auto i = (size_t) band;
-    const float level = proc.detLevelDb[i].load();
+    const float level = fr.det[i];
     const float thr = apvts.getRawParameterValue (bandParamID (band, pid::threshold))->load();
     inMeter.setValue ((level + 60.0f) / 60.0f, (thr + 60.0f) / 60.0f);
-    grMeter.setValue (std::abs (proc.dynGainDb[i].load()) / 24.0f);
-    grMeter.setColour (proc.dynGainDb[i].load() > 0.0f ? theme::band (band) : theme::amber);
+    grMeter.setValue (std::abs (fr.dyn[i]) / 24.0f);
+    grMeter.setColour (fr.dyn[i] > 0.0f ? theme::band (band) : theme::amber);
 
-    outMeter.setLevels (proc.outPeak[0].exchange (0.0f), proc.outPeak[1].exchange (0.0f));
+    outMeter.setLevels (fr.peak[0], fr.peak[1], fr.dtSec);
 
     undoButton.setEnabled (proc.undoManager.canUndo());
     redoButton.setEnabled (proc.undoManager.canRedo());
@@ -310,7 +312,22 @@ TMDynamicEQAudioProcessorEditor::TMDynamicEQAudioProcessorEditor (TMDynamicEQAud
         c->setFixedAspectRatio (aspect);
     setSize (tmdeq::MainView::designW, tmdeq::MainView::designH);
 
-    startTimerHz (30);
+    startTimerHz (60);
+}
+
+void TMDynamicEQAudioProcessorEditor::onVBlank()
+{
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    lastVBlankMs = now;
+    if (now - lastTickMs >= 12.0) // <= ~80 fps on high refresh-rate screens
+        tick();
+}
+
+void TMDynamicEQAudioProcessorEditor::timerCallback()
+{
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    if (now - lastVBlankMs > 100.0 && now - lastTickMs >= 12.0)
+        tick();
 }
 
 TMDynamicEQAudioProcessorEditor::~TMDynamicEQAudioProcessorEditor()
