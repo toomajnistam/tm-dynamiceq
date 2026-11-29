@@ -470,7 +470,7 @@ void ResponseDisplay::drawGrid (juce::Graphics& g)
     }
 
     // labels
-    g.setFont (fonts::get (11.5f, 1));
+    g.setFont (fonts::get (12.0f, 1));
     g.setColour (theme::textDim);
     for (int db = -18; db <= 18; db += 6)
     {
@@ -498,7 +498,7 @@ void ResponseDisplay::drawGrid (juce::Graphics& g)
     // analyzer scale (right side)
     if (analyzerActive)
     {
-        g.setFont (fonts::get (10.5f, 1));
+        g.setFont (fonts::get (11.5f, 1));
         g.setColour (theme::teal.withAlpha (0.55f));
         for (int adb : { -30, -60 })
         {

@@ -2,7 +2,7 @@
 // and dynamic curves have content, then renders the editor to a PNG.
 //
 //   cmake -B build -DTMDEQ_BUILD_SNAPSHOT=ON && cmake --build build --target TMDEQ_Snapshot
-//   ./build/TMDEQ_Snapshot_artefacts/<Config>/TMDEQ_Snapshot screenshot.png [scale]
+//   ./build/TMDEQ_Snapshot_artefacts/<Config>/TMDEQ_Snapshot screenshot.png [scale | WxH]
 //   ./build/TMDEQ_Snapshot_artefacts/<Config>/TMDEQ_Snapshot --selftest
 //   ./build/TMDEQ_Snapshot_artefacts/<Config>/TMDEQ_Snapshot out.png 1 full   (all 8 bands)
 
@@ -415,6 +415,107 @@ int runSelfTest()
         }
         check (lag / sr * 1000.0 < 30.0, "pacer: excess backlog with stopped transport is caught up (ms left)", lag / sr * 1000.0);
     }
+    //============================================================================== editor sizing
+    {
+        using Ed = TMDynamicEQAudioProcessorEditor;
+        auto makeEditor = [] (TMDynamicEQAudioProcessor& p)
+        {
+            return std::unique_ptr<Ed> (dynamic_cast<Ed*> (p.createEditorIfNeeded()));
+        };
+        // every child of the view (recursively), mapped into editor coordinates, must lie inside
+        // the editor; the view must be scaled uniformly by min(w/1100, h/620)
+        auto checkLayout = [&] (Ed& ed, int w, int h)
+        {
+            ed.setSize (w, h);
+            auto& view = ed.getView();
+            const auto edBounds = ed.getLocalBounds().toFloat().expanded (0.51f);
+            bool inside = true;
+            int n = 0;
+            std::function<void (juce::Component&)> visit = [&] (juce::Component& c)
+            {
+                for (auto* ch : c.getChildren())
+                {
+                    if (! ch->isVisible() || ch->getWidth() <= 0)
+                        continue;
+                    const auto inView = view.getLocalArea (ch->getParentComponent(), ch->getBounds().toFloat());
+                    // view-local -> editor-local goes through the view's transform
+                    const auto inEd = ed.getLocalArea (&view, inView);
+                    inside = inside && edBounds.contains (inEd) && view.getLocalBounds().toFloat().expanded (0.51f).contains (inView);
+                    ++n;
+                    visit (*ch);
+                }
+            };
+            visit (view);
+            const auto viewInEd = ed.getLocalArea (&view, view.getLocalBounds().toFloat());
+            const float expS = juce::jmin ((float) w / 1100.0f, (float) h / 620.0f);
+            const auto& t = view.getTransform();
+            const bool uniform = std::abs (t.mat00 - expS) < 1e-4f && std::abs (t.mat11 - expS) < 1e-4f
+                              && std::abs (t.mat01) < 1e-6f && std::abs (t.mat10) < 1e-6f;
+            // the view fills the editor along the constrained axis and (up to 2x stretch) the other one too
+            // the view fills the editor (to the floor of one design pixel), centred
+            const float tol = 1.0f + expS;
+            const bool fills = std::abs (viewInEd.getWidth() - (float) w) <= tol && std::abs (viewInEd.getHeight() - (float) h) <= tol
+                            && std::abs (viewInEd.getCentreX() - w * 0.5f) < 1.0f && std::abs (viewInEd.getCentreY() - h * 0.5f) < 1.0f;
+            const bool graphOk = view.getDisplay().getWidth() >= 966 && view.getDisplay().getHeight() >= 372;
+            char label[160];
+            std::snprintf (label, sizeof (label), "editor %dx%d: %d children inside, uniform scale %.3f, fills window, graph absorbs extra (view %dx%d)",
+                           w, h, n, (double) expS, view.getWidth(), view.getHeight());
+            check (inside && uniform && fills && graphOk && n > 20 && edBounds.contains (viewInEd), label, (double) t.mat00);
+        };
+
+        TMDynamicEQAudioProcessor p;
+        auto ed = makeEditor (p);
+        check (ed != nullptr && ed->getWidth() == 770 && ed->getHeight() == 434, "new instance opens at 70 % (770x434)", ed->getWidth());
+        check (ed->isResizable() && ed->getConstrainer() != nullptr && ed->getConstrainer()->getMinimumWidth() == 550
+               && ed->getConstrainer()->getMaximumWidth() == 2200,
+               "resizable by host, limits 550x310 .. 2200x1240", ed->getConstrainer()->getMinimumWidth());
+
+        for (auto sz : { juce::Point<int> (770, 434), { 1100, 620 }, { 900, 300 }, { 600, 900 }, { 1700, 700 },
+                         { 550, 310 }, { 2200, 1240 }, { 300, 200 }, { 2600, 400 }, { 1155, 651 }, { 963, 543 } })
+            checkLayout (*ed, sz.x, sz.y);
+
+        // host-style negotiation (what JUCE's VST3 checkSizeConstraint does with getConstrainer()):
+        // limits only, the proposed aspect ratio is kept
+        {
+            auto* c = ed->getConstrainer();
+            juce::Rectangle<int> r (0, 0, 1700, 700), r2 (0, 0, 300, 2000);
+            c->checkBounds (r, ed->getBounds(), juce::Desktop::getInstance().getDisplays().getTotalBounds (true), false, false, true, true);
+            c->checkBounds (r2, ed->getBounds(), juce::Desktop::getInstance().getDisplays().getTotalBounds (true), false, false, true, true);
+            check (r.getWidth() == 1700 && r.getHeight() == 700 && r2.getWidth() == 550 && r2.getHeight() == 1240,
+                   "host-proposed sizes: clamped to limits, any aspect accepted", r2.getWidth());
+        }
+
+        // size is remembered in the state (not as a parameter) and restored by a new instance
+        ed->setSize (1000, 564);
+        check (p.uiWidth.load() == 1000 && p.uiHeight.load() == 564, "editor size tracked by the processor", p.uiWidth.load());
+        const int numParams = p.getParameters().size();
+        juce::MemoryBlock mb;
+        p.getStateInformation (mb);
+        p.editorBeingDeleted (ed.get());
+        ed.reset();
+
+        TMDynamicEQAudioProcessor q;
+        q.setStateInformation (mb.getData(), (int) mb.getSize());
+        auto ed2 = makeEditor (q);
+        check (ed2->getWidth() == 1000 && ed2->getHeight() == 564 && q.getParameters().size() == numParams
+               && ! q.apvts.state.hasProperty ("uiWidth"),
+               "UI size state round trip (1000x564), parameters unchanged", ed2->getWidth());
+        q.editorBeingDeleted (ed2.get());
+        ed2.reset();
+
+        // an old session (no uiWidth/uiHeight) opens at the default size
+        auto xml = juce::AudioProcessor::getXmlFromBinary (mb.getData(), (int) mb.getSize());
+        xml->removeAttribute ("uiWidth");
+        xml->removeAttribute ("uiHeight");
+        juce::MemoryBlock old;
+        juce::AudioProcessor::copyXmlToBinary (*xml, old);
+        TMDynamicEQAudioProcessor r;
+        r.setStateInformation (old.getData(), (int) old.getSize());
+        auto ed3 = makeEditor (r);
+        check (ed3->getWidth() == 770 && ed3->getHeight() == 434, "session without UI size opens at 770x434", ed3->getWidth());
+        r.editorBeingDeleted (ed3.get());
+        ed3.reset();
+    }
     std::printf ("%s\n", failures == 0 ? "ALL PASSED" : "FAILURES");
     return failures == 0 ? 0 : 1;
 }
@@ -429,7 +530,11 @@ int main (int argc, char** argv)
 
     const juce::File outFile (argc > 1 ? juce::File::getCurrentWorkingDirectory().getChildFile (argv[1])
                                        : juce::File::getCurrentWorkingDirectory().getChildFile ("screenshot.png"));
-    const float scale = argc > 2 ? (float) std::atof (argv[2]) : 1.0f;
+    // second argument: a scale ("0.7") or an editor size ("1700x700")
+    const juce::String sizeArg (argc > 2 ? argv[2] : "1");
+    const float scale = sizeArg.containsChar ('x') ? 1.0f : (float) sizeArg.getDoubleValue();
+    const int edW = sizeArg.containsChar ('x') ? sizeArg.upToFirstOccurrenceOf ("x", false, false).getIntValue() : juce::roundToInt (1100 * scale);
+    const int edH = sizeArg.containsChar ('x') ? sizeArg.fromFirstOccurrenceOf ("x", false, false).getIntValue() : juce::roundToInt (620 * scale);
 
     constexpr double sr = 48000.0;
     constexpr int block = 512;
@@ -453,7 +558,7 @@ int main (int argc, char** argv)
     if (editor == nullptr)
         return 1;
 
-    editor->setSize (juce::roundToInt (1100 * scale), juce::roundToInt (620 * scale));
+    editor->setSize (edW, edH);
     editor->getView().selectBand (added);
     editor->getView().getTimeline().setOfflineMode (3.0 * block / sr); // ticked every 3 blocks below
     editor->getView().getDisplay().previewNodeReadout (added, true); // drag readout + guide
@@ -498,6 +603,7 @@ int main (int argc, char** argv)
     os.flush();
     std::printf ("wrote %s (%dx%d)\n", outFile.getFullPathName().toRawUTF8(), img.getWidth(), img.getHeight());
 
+    proc->editorBeingDeleted (ed.get());
     ed.reset();
     proc.reset();
     return 0;

@@ -1,7 +1,7 @@
 # TM Dynamic EQ
 
 A zero-latency dynamic EQ plugin (VST3 / AU) with up to 8 bands, built with JUCE 8.
-Version 0.2.1. The band DSP is a C++ port of the `TM_DynamicEQ.jsfx` (v0.3.1) REAPER JSFX prototype, with a new UI.
+Version 0.2.2. The band DSP is a C++ port of the `TM_DynamicEQ.jsfx` (v0.3.1) REAPER JSFX prototype, with a new UI.
 
 ![screenshot](screenshot.png)
 
@@ -9,6 +9,7 @@ Version 0.2.1. The band DSP is a C++ port of the `TM_DynamicEQ.jsfx` (v0.3.1) RE
 
 **TM Dynamic EQ** یک اکولایزر داینامیک با تأخیر صفر و حداکثر ۸ باند است (فرمت VST3 و AU) که با JUCE 8 ساخته شده و DSP آن نسخهٔ C++ همان JSFX نسخهٔ 0.3.1 است.
 
+- **تازه در 0.2.2:** پنجرهٔ پلاگین حالا با اندازهٔ کوچک‌تر (حدود ۷۰٪ قبلی، 770×434) باز می‌شود. تغییر اندازه از **قاب پنجرهٔ ریپر** (FX window) هم درست کار می‌کند: هر اندازه‌ای که ریپر بدهد، کل رابط بدون بیرون‌زدگی داخل پنجره جا می‌گیرد و فضای اضافه به نمودار داده می‌شود. گوشهٔ پایین‌راستِ خود پلاگین مثل قبل با نسبت ثابت بزرگ/کوچک می‌کند (۵۰٪ تا ۲۰۰٪). آخرین اندازه همراه پروژه ذخیره می‌شود و دفعهٔ بعد با همان اندازه باز می‌شود (پروژه‌های قدیمی با اندازهٔ پیش‌فرض جدید). چند برچسب کوچک کمی درشت‌تر شده‌اند تا در اندازهٔ کوچک خوانا بمانند. صدا و پارامترها تغییری نکرده‌اند.
 - **تازه در 0.2.1:** آنالایزر، منحنی زنده (نارنجی)، نقطهٔ نارنجی گین زنده روی هر باند و متِرهای IN / GR / OUTPUT حالا **هم‌زمان با صدایی که می‌شنوید** حرکت می‌کنند، حتی وقتی در REAPER گزینهٔ Anticipative FX روشن است (دیگر لازم نیست «Prevent anticipative FX» را روشن کنید).
   ریپر صدا را تا چند صد میلی‌ثانیه زودتر از پخش پردازش می‌کند؛ پلاگین حالا هر تکه صدا را با شمارهٔ نمونه علامت می‌زند و نمایش را با زمان واقعی پخش جلو می‌برد. در REAPER (VST3) موقعیت دقیق «آنچه شنیده می‌شود» مستقیم از خود ریپر خوانده می‌شود. هیچ تأخیری به صدا اضافه نمی‌شود (Latency همچنان صفر).
 - **تازه در 0.2.1:** آنالایزر سریع‌تر، شبیه SPAN: ۶۰ فریم در ثانیه، پنجرهٔ FFT کوتاه‌تر (2048 نمونه در 44.1/48 کیلوهرتز، 4096 در نرخ‌های بالاتر)، افت ۷۰ dB بر ثانیه مستقل از نرخ فریم، و بالا رفتن فوری.
@@ -41,7 +42,11 @@ Version 0.2.1. The band DSP is a C++ port of the `TM_DynamicEQ.jsfx` (v0.3.1) RE
 - Playback-aligned visuals: the analyzer, live curve, live-gain markers and all meters show the
   audio when it is heard, also with REAPER's anticipative FX processing (see below).
 - Smoothed Freq / Gain / Q / Output parameters, full state save/restore, undo/redo.
-- Resizable UI with fixed aspect ratio (default 1100 × 620).
+- Resizable UI: opens at 770 × 434 (70 % of the 1100 × 620 design); the corner resizer keeps the
+  aspect ratio (50 %–200 %). The host window (e.g. REAPER's FX window frame) may set any size: the
+  UI is scaled uniformly by min(w / 1100, h / 620) and the graph, bottom panel and output strip
+  absorb the extra width / height, so nothing is ever clipped. The last size is saved with the
+  session (state properties `uiWidth` / `uiHeight`, not parameters).
 
 ### Playback-aligned visuals (anticipative FX)
 
@@ -105,7 +110,8 @@ Linux needs: `libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor
 cmake -B build -DTMDEQ_BUILD_SNAPSHOT=ON
 cmake --build build --target TMDEQ_Snapshot
 ./build/TMDEQ_Snapshot_artefacts/Release/TMDEQ_Snapshot screenshot.png
-./build/TMDEQ_Snapshot_artefacts/Release/TMDEQ_Snapshot --selftest   # DSP, add/remove/undo, state + 0.1.0 compatibility, visual sync (FIFOs, simulated anticipative host)
+./build/TMDEQ_Snapshot_artefacts/Release/TMDEQ_Snapshot --selftest   # DSP, add/remove/undo, state + 0.1.0 compatibility, visual sync (FIFOs, simulated anticipative host), editor sizing
+./build/TMDEQ_Snapshot_artefacts/Release/TMDEQ_Snapshot wide.png 1700x700   # render at any editor size
 ./build/TMDEQ_Snapshot_artefacts/Release/TMDEQ_Snapshot all8.png 1 full   # layout check with all 8 bands
 ```
 
@@ -116,6 +122,13 @@ Windows (VST3, x64) and macOS (universal VST3 + AU, ad-hoc signed), and uploads 
 Pushing a tag `v*` (e.g. `git tag v0.2.0 && git push origin v0.2.0`) also creates a GitHub Release with the zips.
 
 ## Changelog
+
+- **0.2.2** — Opens at 770 × 434 (70 %). Host-driven resizing fixed: the editor accepts any size the
+  host sets (REAPER's FX window frame, DPI changes) — uniform scale by min(w/1100, h/620), extra space
+  goes to the graph / panels, never clipped. Host negotiation (VST3 `checkSizeConstraint`) clamps to
+  550 × 310 … 2200 × 1240 with any aspect ratio; the corner resizer keeps the aspect ratio. Editor size
+  saved in the state (`uiWidth` / `uiHeight`); older sessions open at the default size. Slightly larger
+  small labels for readability at 70 %. No DSP or parameter changes.
 
 - **0.2.1** — Visuals in sync with playback with REAPER anticipative FX on (analyzer, live curve,
   live-gain markers, IN / GR / output meters); exact audible position from REAPER for VST3.

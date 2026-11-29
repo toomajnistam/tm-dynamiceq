@@ -325,9 +325,16 @@ void TMDynamicEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     }
 }
 
+static const juce::Identifier uiWidthID { "uiWidth" }, uiHeightID { "uiHeight" };
+
 void TMDynamicEQAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto st = apvts.copyState();
+    if (uiWidth.load() > 0 && uiHeight.load() > 0)
+    {
+        st.setProperty (uiWidthID, uiWidth.load(), nullptr);
+        st.setProperty (uiHeightID, uiHeight.load(), nullptr);
+    }
     if (auto xml = st.createXml())
         copyXmlToBinary (*xml, destData);
 }
@@ -339,6 +346,16 @@ void TMDynamicEQAudioProcessor::setStateInformation (const void* data, int sizeI
         return;
 
     auto tree = juce::ValueTree::fromXml (*xml);
+
+    // editor size (not a parameter). Sessions without it keep the default size. While the editor
+    // is open its current size wins (e.g. a host undo restoring an older state).
+    if (tree.hasProperty (uiWidthID) && tree.hasProperty (uiHeightID) && getActiveEditor() == nullptr)
+    {
+        uiWidth.store ((int) tree.getProperty (uiWidthID));
+        uiHeight.store ((int) tree.getProperty (uiHeightID));
+    }
+    tree.removeProperty (uiWidthID, nullptr);
+    tree.removeProperty (uiHeightID, nullptr);
 
     // v0.1.0 sessions have no "bN_used": they always ran 4 bands, so mark bands 1-4 used
     // (slots 5-8 are missing too and fall back to their defaults = unused).

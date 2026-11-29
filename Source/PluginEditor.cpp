@@ -140,7 +140,7 @@ void MainView::updateBandControlsEnabled()
 
 void MainView::layoutBandRow()
 {
-    const int bx = bottomPanel.getX(), by = bottomPanel.getY();
+    const int bx = contentX, by = bottomPanel.getY();
     const int pw = pills.getIdealWidth();
     pills.setBounds (bx + 78, by + row1Y, pw, rowH);
     power.setBounds (pills.getRight() + 10, by + row1Y + 1, 28, 28);
@@ -200,21 +200,27 @@ void MainView::tick()
     if (modeSwitch.getIndex() != lastMode)
     {
         lastMode = modeSwitch.getIndex();
-        repaint (bottomPanel.getX() + 760, bottomPanel.getY() + row1Y, 120, rowH);
+        repaint (contentX + 760, bottomPanel.getY() + row1Y, 120, rowH);
     }
 }
 
 void MainView::resized()
 {
-    display.setBounds (16, 62, 966, 372);
-    bottomPanel = { 16, 444, 966, 160 };
-    outPanel = { 994, 62, 90, 542 };
+    // The view is at least the design size; any extra (the host window has a different aspect
+    // ratio than the design) goes to the graph, the bottom panel's width and the output strip's
+    // height. The bottom panel's controls stay centred in it.
+    const int dx = juce::jmax (0, getWidth() - designW), dy = juce::jmax (0, getHeight() - designH);
+
+    display.setBounds (16, 62, 966 + dx, 372 + dy);
+    bottomPanel = { 16, 444 + dy, 966 + dx, 160 };
+    outPanel = { 994 + dx, 62, 90, 542 + dy };
+    contentX = bottomPanel.getX() + dx / 2;
 
     analyzerSeg.setBounds (560, 17, 180, 30);
-    undoButton.setBounds (1004, 15, 34, 34);
-    redoButton.setBounds (1046, 15, 34, 34);
+    undoButton.setBounds (1004 + dx, 15, 34, 34);
+    redoButton.setBounds (1046 + dx, 15, 34, 34);
 
-    const int bx = bottomPanel.getX(), by = bottomPanel.getY();
+    const int bx = contentX, by = bottomPanel.getY();
     layoutBandRow();
     typeSeg.setBounds (bx + typeX, by + row1Y, typeW, rowH);
     modeSwitch.setBounds (bx + 880, by + row1Y + 2, 50, 26);
@@ -225,9 +231,9 @@ void MainView::resized()
     inMeter.setBounds (bx + inMeterX, by + row2Y + 4, meterW, 62);
     grMeter.setBounds (bx + grMeterX, by + row2Y + 4, meterW, 62);
 
-    const int ox = outPanel.getX(), oy = outPanel.getY();
-    outFader.setBounds (ox + 8, oy + 40, 42, 452);
-    outMeter.setBounds (ox + 58, oy + 40 + 12, 20, 452 - 24);
+    const int ox = outPanel.getX(), oy = outPanel.getY(), fh = outPanel.getHeight() - 90;
+    outFader.setBounds (ox + 8, oy + 40, 42, fh);
+    outMeter.setBounds (ox + 58, oy + 40 + 12, 20, fh - 24);
 }
 
 void MainView::paint (juce::Graphics& g)
@@ -248,7 +254,7 @@ void MainView::paint (juce::Graphics& g)
     g.drawText ("TM DYNAMIC EQ", 26, 8, 420, 50, juce::Justification::centredLeft);
 
     g.setColour (theme::textDim);
-    g.setFont (fonts::get (11.5f, 2, 0.08f));
+    g.setFont (fonts::get (12.0f, 2, 0.08f));
     g.drawText ("ANALYZER", 466, 17, 88, 30, juce::Justification::centredRight);
 
     // panels
@@ -256,7 +262,7 @@ void MainView::paint (juce::Graphics& g)
     theme::drawGlassPanel (g, outPanel.toFloat());
 
     // bottom panel labels
-    const int bx = bottomPanel.getX(), by = bottomPanel.getY();
+    const int bx = contentX, by = bottomPanel.getY();
     g.setColour (theme::textDim);
     g.setFont (fonts::get (12.0f, 2, 0.08f));
     g.drawText ("BAND", bx + 22, by + row1Y, 50, rowH, juce::Justification::centredLeft);
@@ -277,44 +283,83 @@ void MainView::paint (juce::Graphics& g)
 
     // meter captions
     g.setColour (theme::textFaint);
-    g.setFont (fonts::get (9.5f, 2, 0.05f));
-    g.drawText ("IN", bx + inMeterX - 4, by + row2Y + 68, meterW + 8, 12, juce::Justification::centred);
-    g.drawText ("GR", bx + grMeterX - 4, by + row2Y + 68, meterW + 8, 12, juce::Justification::centred);
+    g.setFont (fonts::get (10.5f, 2, 0.05f));
+    g.drawText ("IN", bx + inMeterX - 12, by + row2Y + 68, meterW + 12, 13, juce::Justification::centredRight);
+    g.drawText ("GR", bx + grMeterX - 1, by + row2Y + 68, meterW + 14, 13, juce::Justification::centredLeft);
 
     // output panel
-    const int ox = outPanel.getX(), oy = outPanel.getY();
+    const int ox = outPanel.getX(), oy = outPanel.getY(), ob = outPanel.getBottom();
     g.setColour (theme::textDim);
     g.setFont (fonts::get (12.0f, 2, 0.1f));
     g.drawText ("OUTPUT", ox, oy + 12, outPanel.getWidth(), 18, juce::Justification::centred);
 
     g.setColour (theme::text);
     g.setFont (fonts::get (13.0f, 2));
-    g.drawText (outFader.getTextFromValue (outFader.getValue()), ox, oy + 500, outPanel.getWidth(), 18,
+    g.drawText (outFader.getTextFromValue (outFader.getValue()), ox, ob - 42, outPanel.getWidth(), 18,
                 juce::Justification::centred);
     g.setColour (theme::textFaint);
-    g.setFont (fonts::get (10.0f, 1, 0.05f));
-    g.drawText ("GAIN", ox, oy + 518, outPanel.getWidth(), 14, juce::Justification::centred);
+    g.setFont (fonts::get (11.0f, 1, 0.05f));
+    g.drawText ("GAIN", ox, ob - 24, outPanel.getWidth(), 14, juce::Justification::centred);
 }
 
 } // namespace tmdeq
 
 //==============================================================================
 TMDynamicEQAudioProcessorEditor::TMDynamicEQAudioProcessorEditor (TMDynamicEQAudioProcessor& p)
-    : AudioProcessorEditor (&p), view (p)
+    : AudioProcessorEditor (&p), proc (p), view (p)
 {
     setLookAndFeel (&lnf);
     addAndMakeVisible (view);
 
-    constexpr double aspect = (double) tmdeq::MainView::designW / (double) tmdeq::MainView::designH;
-    setResizable (true, true);
-    setResizeLimits (770, 434, 2200, 1240);
-    if (auto* c = getConstrainer())
-        c->setFixedAspectRatio (aspect);
-    setSize (tmdeq::MainView::designW, tmdeq::MainView::designH);
+    // Two constrainers:
+    //  - the editor's own one (getConstrainer()) is what hosts negotiate with (JUCE's VST3
+    //    checkSizeConstraint, AU, standalone window): size limits only, any aspect ratio, because
+    //    resized() lays the UI out for any size - so the content always follows the host window;
+    //  - the bottom-right corner resizer keeps the design's aspect ratio.
+    // Hosts may still set sizes outside both (REAPER's FX window, DPI changes): resized() accepts
+    // whatever it gets and never clips.
+    setResizable (true, false);
+    setResizeLimits (minW, minH, maxW, maxH);
+    cornerConstrainer.setSizeLimits (minW, minH, maxW, maxH);
+    cornerConstrainer.setFixedAspectRatio ((double) designW / (double) designH);
+    corner = std::make_unique<juce::ResizableCornerComponent> (this, &cornerConstrainer);
+    addAndMakeVisible (*corner);
+    corner->setAlwaysOnTop (true);
+
+    const auto initial = getInitialSize (p);
+    setSize (initial.x, initial.y);
+    rememberSize = true;
 
     startTimerHz (60);
 }
 
+juce::Point<int> TMDynamicEQAudioProcessorEditor::getInitialSize (const TMDynamicEQAudioProcessor& p)
+{
+    const int w = p.uiWidth.load(), h = p.uiHeight.load();
+    if (w <= 0 || h <= 0)
+        return { defaultW, defaultH };
+    return { juce::jlimit (minW, maxW, w), juce::jlimit (minH, maxH, h) };
+}
+
+TMDynamicEQAudioProcessorEditor::Layout TMDynamicEQAudioProcessorEditor::computeLayout (int w, int h)
+{
+    Layout l;
+    w = juce::jmax (1, w);
+    h = juce::jmax (1, h);
+    const double sx = (double) w / designW, sy = (double) h / designH;
+    l.scale = (float) juce::jmin (sx, sy);
+
+    // the view's size in design units: the design, stretched along the free axis so the content
+    // always fills the window (the graph / panels absorb the extra, see MainView::resized())
+    const double s = l.scale;
+    l.viewW = sx <= sy ? designW : juce::jmax (designW, (int) std::floor ((double) w / s + 1.0e-3));
+    l.viewH = sy <= sx ? designH : juce::jmax (designH, (int) std::floor ((double) h / s + 1.0e-3));
+
+    // centre the sub-pixel remainder
+    l.offsetX = (float) juce::jmax (0.0, ((double) w - l.viewW * s) * 0.5);
+    l.offsetY = (float) juce::jmax (0.0, ((double) h - l.viewH * s) * 0.5);
+    return l;
+}
 void TMDynamicEQAudioProcessorEditor::onVBlank()
 {
     const double now = juce::Time::getMillisecondCounterHiRes();
@@ -338,12 +383,25 @@ TMDynamicEQAudioProcessorEditor::~TMDynamicEQAudioProcessorEditor()
 
 void TMDynamicEQAudioProcessorEditor::paint (juce::Graphics& g)
 {
-    g.fillAll (tmdeq::theme::background);
+    // only visible in the (rare) margins around the view
+    g.fillAll (tmdeq::theme::backgroundLo);
 }
 
 void TMDynamicEQAudioProcessorEditor::resized()
 {
-    const float scale = (float) getWidth() / (float) tmdeq::MainView::designW;
-    view.setBounds (0, 0, tmdeq::MainView::designW, tmdeq::MainView::designH);
-    view.setTransform (juce::AffineTransform::scale (scale));
+    // Called for every size change: the corner resizer, setSize(), and the host (VST3 onSize goes
+    // straight to setBounds without the constrainer, so the size may have any aspect ratio).
+    const auto l = computeLayout (getWidth(), getHeight());
+    view.setTransform ({});
+    view.setBounds (0, 0, l.viewW, l.viewH);
+    view.setTransform (juce::AffineTransform::scale (l.scale).translated (l.offsetX, l.offsetY));
+
+    if (corner != nullptr)
+        corner->setBounds (getWidth() - cornerSize, getHeight() - cornerSize, cornerSize, cornerSize);
+
+    if (rememberSize && getWidth() > 0 && getHeight() > 0)
+    {
+        proc.uiWidth.store (getWidth());
+        proc.uiHeight.store (getHeight());
+    }
 }

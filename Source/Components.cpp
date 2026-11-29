@@ -38,11 +38,11 @@ void Knob::paint (juce::Graphics& g)
 {
     const int top = slider.getBottom() + 2;
     g.setColour (theme::text.withAlpha (0.92f));
-    g.setFont (fonts::get (11.5f, 2, 0.06f));
+    g.setFont (fonts::get (12.0f, 2, 0.06f));
     g.drawText (name, 0, top, getWidth(), 15, juce::Justification::centred);
 
     g.setColour (theme::textDim);
-    g.setFont (fonts::get (11.0f, 1));
+    g.setFont (fonts::get (12.0f, 1));
     g.drawText (slider.getTextFromValue (slider.getValue()), 0, top + 15, getWidth(), 14,
                 juce::Justification::centred);
 }

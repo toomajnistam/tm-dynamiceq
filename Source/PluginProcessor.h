@@ -64,6 +64,9 @@ public:
 
     /** Band selected in the editor (kept here so it survives editor close/reopen). */
     std::atomic<int> uiSelectedBand { 0 };
+    /** Last editor size (logical pixels), saved with the state as "uiWidth"/"uiHeight"
+        (not parameters). 0 = never set: the editor opens at its default (70 %) size. */
+    std::atomic<int> uiWidth { 0 }, uiHeight { 0 };
 
     //============================================================================== bands (message thread)
     bool isBandUsed (int band) const;
