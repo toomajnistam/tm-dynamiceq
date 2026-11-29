@@ -23,6 +23,10 @@ namespace tmdeq::theme
         juce::Colour (0xffffb547), // amber
         juce::Colour (0xff6ee7b7), // mint
         juce::Colour (0xff4c8dff), // blue
+        juce::Colour (0xffa78bfa), // violet
+        juce::Colour (0xfff472b6), // pink
+        juce::Colour (0xff22d3ee), // cyan
+        juce::Colour (0xffa3e635), // lime
     };
 
     inline juce::Colour band (int b) { return bandColours[juce::jlimit (0, numBands - 1, b)]; }

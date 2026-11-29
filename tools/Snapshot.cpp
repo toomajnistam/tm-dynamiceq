@@ -4,6 +4,7 @@
 //   cmake -B build -DTMDEQ_BUILD_SNAPSHOT=ON && cmake --build build --target TMDEQ_Snapshot
 //   ./build/TMDEQ_Snapshot_artefacts/<Config>/TMDEQ_Snapshot screenshot.png [scale]
 //   ./build/TMDEQ_Snapshot_artefacts/<Config>/TMDEQ_Snapshot --selftest
+//   ./build/TMDEQ_Snapshot_artefacts/<Config>/TMDEQ_Snapshot out.png 1 full   (all 8 bands)
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
@@ -71,46 +72,142 @@ int runSelfTest()
     };
 
     using namespace tmdeq;
+    auto prepare = [&] (TMDynamicEQAudioProcessor& p)
     {
-        TMDynamicEQAudioProcessor p;
         p.setPlayConfigDetails (2, 2, sr, block);
         p.prepareToPlay (sr, block);
+    };
+    auto gainAt = [&] (TMDynamicEQAudioProcessor& p, double freq, double seconds = 1.0)
+    {
+        const auto r = runSine (p, freq, 0.1, seconds);
+        return 20.0 * std::log10 (r[1] / r[0]);
+    };
+    auto usedMask = [] (TMDynamicEQAudioProcessor& p)
+    {
+        int m = 0;
+        for (int b = 0; b < numBands; ++b)
+            m |= p.isBandUsed (b) ? (1 << b) : 0;
+        return m;
+    };
+    // use only band `b` (slot 0..7)
+    auto soloBand = [] (TMDynamicEQAudioProcessor& p, int b)
+    {
+        for (int i = 0; i < numBands; ++i)
+            setParam (p, bandParamID (i, pid::used), i == b ? 1.0f : 0.0f);
+    };
+
+    {
+        TMDynamicEQAudioProcessor p;
+        prepare (p);
+        check (p.getNumUsedBands() == 1 && p.isBandUsed (0), "default state: only band 1 used", p.getNumUsedBands());
         const auto r = runSine (p, 1000.0, 0.1, 1.0);
         check (r[2] < 1e-5, "defaults are transparent at -20 dBFS (max |out-in|)", r[2]);
+        const auto r2 = runSine (p, 120.0, 0.5, 1.0);
+        check (r2[2] < 1e-5, "defaults are transparent at -6 dBFS, 120 Hz", r2[2]);
         check (p.getLatencySamples() == 0, "reports 0 latency", p.getLatencySamples());
     }
     {
         TMDynamicEQAudioProcessor p;
-        for (int b = 0; b < numBands; ++b) setParam (p, bandParamID (b, pid::enable), b == 1 ? 1.0f : 0.0f);
+        soloBand (p, 1);
         setBand (p, 1, bell, 1000.0f, 6.0f, 1.0f, 0.0f, 2.0f, 6.0f, modeCut);
-        p.setPlayConfigDetails (2, 2, sr, block);
-        p.prepareToPlay (sr, block);
-        const auto r = runSine (p, 1000.0, 0.1, 1.0);
-        const double db = 20.0 * std::log10 (r[1] / r[0]);
+        prepare (p);
+        const double db = gainAt (p, 1000.0);
         check (std::abs (db - 6.0) < 0.1, "static bell +6 dB at centre", db);
     }
     {
         TMDynamicEQAudioProcessor p;
-        for (int b = 0; b < numBands; ++b) setParam (p, bandParamID (b, pid::enable), b == 1 ? 1.0f : 0.0f);
+        soloBand (p, 1);
         // dynamic cut: threshold -40, ratio 20, range 9 -> sine at -20 dBFS in band should hit the range limit
         setBand (p, 1, bell, 1000.0f, 0.0f, 1.0f, -40.0f, 20.0f, 9.0f, modeCut);
-        p.setPlayConfigDetails (2, 2, sr, block);
-        p.prepareToPlay (sr, block);
-        const auto r = runSine (p, 1000.0, 0.1, 1.5);
-        const double db = 20.0 * std::log10 (r[1] / r[0]);
+        prepare (p);
+        const double db = gainAt (p, 1000.0, 1.5);
         check (std::abs (db + 9.0) < 0.5, "dynamic cut limited by range (-9 dB)", db);
         check (std::abs (p.dynGainDb[1].load() + 9.0f) < 0.01f, "exposed dyn gain = -9 dB", p.dynGainDb[1].load());
     }
     {
+        // unused band with gain set must not be processed
+        TMDynamicEQAudioProcessor p;
+        setBand (p, 5, bell, 1000.0f, 12.0f, 1.0f, 0.0f, 2.0f, 6.0f, modeCut);
+        prepare (p);
+        const auto r = runSine (p, 1000.0, 0.1, 1.0);
+        check (r[2] < 1e-5, "unused band (+12 dB set) is not processed", r[2]);
+    }
+    {
+        // add / undo / redo / remove
+        TMDynamicEQAudioProcessor p;
+        prepare (p);
+        const int nb = p.addBand (2000.0f, 6.0f);
+        check (nb == 1 && p.getNumUsedBands() == 2, "addBand activates next free slot (band 2)", nb);
+        const float f = p.apvts.getRawParameterValue (bandParamID (1, pid::freq))->load();
+        check (std::abs (f - 2000.0f) < 0.5f, "added band sits at requested freq", f);
+        const double db = gainAt (p, 2000.0);
+        check (std::abs (db - 6.0) < 0.1, "added band +6 dB at 2 kHz", db);
+
+        p.undoManager.undo();
+        check (usedMask (p) == 1, "undo removes the added band", usedMask (p));
+        const auto r = runSine (p, 2000.0, 0.1, 1.0);
+        check (r[2] < 1e-5, "after undo the plugin is transparent again", r[2]);
+        p.undoManager.redo();
+        check (usedMask (p) == 3, "redo brings it back", usedMask (p));
+
+        const float ff = p.findFreeFrequency();
+        check (ff > 20.0f && std::abs (std::log (ff / 1000.0f)) > 0.3f && std::abs (std::log (ff / 2000.0f)) > 0.3f,
+               "findFreeFrequency avoids used bands", ff);
+
+        p.removeBand (0);
+        check (usedMask (p) == 2, "removeBand(1) leaves only band 2", usedMask (p));
+        p.undoManager.undo();
+        check (usedMask (p) == 3, "undo of remove", usedMask (p));
+
+        int added = 0;
+        while (p.addBand (p.findFreeFrequency()) >= 0 && added < 20) ++added;
+        check (p.getNumUsedBands() == numBands && added == numBands - 2, "fills up to 8 bands, then refuses", p.getNumUsedBands());
+
+        // a re-added slot starts from defaults (previous settings don't leak)
+        setParam (p, bandParamID (4, pid::threshold), -50.0f);
+        p.removeBand (4);
+        const int again = p.addBand (500.0f);
+        const float thr = p.apvts.getRawParameterValue (bandParamID (4, pid::threshold))->load();
+        check (again == 4 && std::abs (thr - ranges::thrDef) < 0.01f, "re-added band starts from defaults", thr);
+    }
+    {
+        // new-format state round trip
         TMDynamicEQAudioProcessor a, b;
-        setParam (a, bandParamID (2, pid::freq), 3456.0f);
+        a.addBand (3456.0f, -3.0f);
         setParam (a, pid::outGain, -4.5f);
         juce::MemoryBlock mb;
         a.getStateInformation (mb);
         b.setStateInformation (mb.getData(), (int) mb.getSize());
-        const float f = b.apvts.getRawParameterValue (bandParamID (2, pid::freq))->load();
+        const float f = b.apvts.getRawParameterValue (bandParamID (1, pid::freq))->load();
         const float o = b.apvts.getRawParameterValue (pid::outGain)->load();
-        check (std::abs (f - 3456.0f) < 0.5f && std::abs (o + 4.5f) < 0.01f, "state save/restore round trip", f);
+        check (std::abs (f - 3456.0f) < 0.5f && std::abs (o + 4.5f) < 0.01f && usedMask (b) == 3,
+               "state save/restore round trip (incl. used bands)", f);
+    }
+    {
+        // v0.1.0 session: no bN_used and no b5..b8 params -> bands 1-4 used, 5-8 unused
+        TMDynamicEQAudioProcessor a;
+        setBand (a, 0, lowShelf, 100.0f, 0.0f, 0.71f, 0.0f, 2.0f, 6.0f, modeCut);
+        setBand (a, 1, bell, 400.0f, 0.0f, 1.0f, 0.0f, 2.0f, 6.0f, modeCut);
+        setBand (a, 2, bell, 2000.0f, 6.0f, 1.0f, 0.0f, 2.0f, 6.0f, modeCut);
+        setBand (a, 3, highShelf, 8000.0f, 0.0f, 0.71f, 0.0f, 2.0f, 6.0f, modeCut);
+        auto st = a.apvts.copyState();
+        for (int i = st.getNumChildren(); --i >= 0;)
+        {
+            const auto id = st.getChild (i).getProperty ("id").toString();
+            if (id.endsWith ("_used") || id.startsWith ("b5_") || id.startsWith ("b6_") || id.startsWith ("b7_") || id.startsWith ("b8_"))
+                st.removeChild (i, nullptr);
+        }
+        juce::MemoryBlock mb;
+        a.copyXmlToBinary (*st.createXml(), mb);
+
+        TMDynamicEQAudioProcessor b;
+        b.setStateInformation (mb.getData(), (int) mb.getSize());
+        check (usedMask (b) == 0x0f, "v0.1.0 state loads with bands 1-4 used, 5-8 unused", usedMask (b));
+        const int t0 = (int) b.apvts.getRawParameterValue (bandParamID (0, pid::type))->load();
+        check (t0 == lowShelf, "v0.1.0 band settings preserved", t0);
+        prepare (b);
+        const double db = gainAt (b, 2000.0);
+        check (std::abs (db - 6.0) < 0.15, "v0.1.0 state sounds the same (+6 dB bell at 2 kHz)", db);
     }
     std::printf ("%s\n", failures == 0 ? "ALL PASSED" : "FAILURES");
     return failures == 0 ? 0 : 1;
@@ -135,11 +232,15 @@ int main (int argc, char** argv)
     proc->setPlayConfigDetails (2, 2, sr, block);
     proc->prepareToPlay (sr, block);
 
-    // a demo setting resembling the concept art
-    setBand (*proc, 0, tmdeq::lowShelf, 60.0f,   0.0f, 0.71f, -30.0f, 2.0f,  6.0f, tmdeq::modeCut);
-    setBand (*proc, 1, tmdeq::bell,     300.0f,  0.0f, 1.2f,  -42.0f, 4.0f, 12.0f, tmdeq::modeCut);
-    setBand (*proc, 2, tmdeq::bell,     2000.0f, 0.0f, 1.0f,  -30.0f, 2.0f,  6.0f, tmdeq::modeCut);
-    setBand (*proc, 3, tmdeq::bell,     7000.0f, 4.0f, 0.9f,  -70.0f, 3.0f,  3.0f, tmdeq::modeBoost);
+    // demo: two bands (band 2 added like the "+" button would), band 2 being dragged
+    setBand (*proc, 0, tmdeq::bell, 300.0f, 0.0f, 1.2f, -42.0f, 4.0f, 12.0f, tmdeq::modeCut);
+    const int added = proc->addBand (3150.0f, 4.5f);
+    setBand (*proc, added, tmdeq::bell, 3150.0f, 4.5f, 0.9f, -70.0f, 3.0f, 3.0f, tmdeq::modeBoost);
+
+    // layout check with all 8 bands:  TMDEQ_Snapshot out.png 1 full
+    if (argc > 3 && juce::String (argv[3]) == "full")
+        for (float g : { 3.0f, -4.0f, 2.0f, -2.5f, 5.0f, -6.0f })
+            proc->addBand (proc->findFreeFrequency(), g);
 
     std::unique_ptr<juce::AudioProcessorEditor> ed (proc->createEditorIfNeeded());
     auto* editor = dynamic_cast<TMDynamicEQAudioProcessorEditor*> (ed.get());
@@ -147,6 +248,8 @@ int main (int argc, char** argv)
         return 1;
 
     editor->setSize (juce::roundToInt (1100 * scale), juce::roundToInt (620 * scale));
+    editor->getView().selectBand (added);
+    editor->getView().getDisplay().previewNodeReadout (added, true); // drag readout + guide
 
     // pink-ish noise + a low tone + a 300 Hz tone
     juce::Random rng (1234);

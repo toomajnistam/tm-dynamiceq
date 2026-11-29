@@ -13,6 +13,7 @@ TMDynamicEQAudioProcessor::TMDynamicEQAudioProcessor()
     {
         auto get = [this, b] (const char* name) { return apvts.getRawParameterValue (bandParamID (b, name)); };
         auto& p = params[(size_t) b];
+        p.used      = get (pid::used);
         p.enable    = get (pid::enable);
         p.type      = get (pid::type);
         p.freq      = get (pid::freq);
@@ -73,6 +74,7 @@ void TMDynamicEQAudioProcessor::prepareToPlay (double sr, int)
         qSm[i].setCurrentAndTargetValue (juce::jmax (0.05, (double) params[i].q->load()));
         gainSm[i].setCurrentAndTargetValue ((double) params[i].gain->load());
         dynGainDb[i].store (0.0f);
+        wasActive[i] = false;
     }
     outSm.reset (sampleRate, smoothSeconds);
     outSm.setCurrentAndTargetValue (std::pow (10.0, (double) outGainParam->load() / 20.0));
@@ -131,7 +133,7 @@ void TMDynamicEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         const auto i = (size_t) b;
         const auto& p = params[i];
         auto& k = bp[i];
-        k.en    = p.enable->load() > 0.5f;
+        k.en    = p.used->load() > 0.5f && p.enable->load() > 0.5f;
         k.type  = juce::jlimit (0, 2, (int) std::lround (p.type->load()));
         k.boost = p.mode->load() > 0.5f;
         k.th    = p.threshold->load();
@@ -143,6 +145,17 @@ void TMDynamicEQAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         freqSm[i].setTargetValue (juce::jmax (1.0, (double) p.freq->load()));
         qSm[i].setTargetValue (juce::jmax (0.05, (double) p.q->load()));
         gainSm[i].setTargetValue ((double) p.gain->load());
+
+        // a band that (re)starts processing begins from clean filter state at its own
+        // settings instead of sweeping from wherever the slot was last left
+        if (k.en && ! wasActive[i])
+        {
+            state[i] = BandState {};
+            freqSm[i].setCurrentAndTargetValue (freqSm[i].getTargetValue());
+            qSm[i].setCurrentAndTargetValue (qSm[i].getTargetValue());
+            gainSm[i].setCurrentAndTargetValue (gainSm[i].getTargetValue());
+        }
+        wasActive[i] = k.en;
     }
     outSm.setTargetValue (std::pow (10.0, (double) outGainParam->load() / 20.0));
     const int anMode = (int) std::lround (analyzerParam->load());
@@ -300,9 +313,122 @@ void TMDynamicEQAudioProcessor::getStateInformation (juce::MemoryBlock& destData
 
 void TMDynamicEQAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    if (auto xml = getXmlFromBinary (data, sizeInBytes))
-        if (xml->hasTagName (apvts.state.getType()))
-            apvts.replaceState (juce::ValueTree::fromXml (*xml));
+    auto xml = getXmlFromBinary (data, sizeInBytes);
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType()))
+        return;
+
+    auto tree = juce::ValueTree::fromXml (*xml);
+
+    // v0.1.0 sessions have no "bN_used": they always ran 4 bands, so mark bands 1-4 used
+    // (slots 5-8 are missing too and fall back to their defaults = unused).
+    bool hasUsed = false;
+    for (const auto& child : tree)
+        hasUsed = hasUsed || child.getProperty ("id").toString().endsWith (juce::String ("_") + pid::used);
+
+    if (! hasUsed)
+        for (int b = 0; b < numLegacyBands; ++b)
+        {
+            juce::ValueTree prm ("PARAM");
+            prm.setProperty ("id", bandParamID (b, pid::used), nullptr);
+            prm.setProperty ("value", 1.0f, nullptr);
+            tree.appendChild (prm, nullptr);
+        }
+
+    apvts.replaceState (tree);
+}
+
+//============================================================================== bands
+bool TMDynamicEQAudioProcessor::isBandUsed (int band) const
+{
+    return band >= 0 && band < numBands && params[(size_t) band].used->load() > 0.5f;
+}
+
+int TMDynamicEQAudioProcessor::getNumUsedBands() const
+{
+    int n = 0;
+    for (int b = 0; b < numBands; ++b)
+        n += isBandUsed (b) ? 1 : 0;
+    return n;
+}
+
+float TMDynamicEQAudioProcessor::findFreeFrequency() const
+{
+    // widest gap on a log axis between 30 Hz, the used bands and 16 kHz
+    std::vector<double> pts { std::log (30.0), std::log (16000.0) };
+    for (int b = 0; b < numBands; ++b)
+        if (isBandUsed (b))
+            pts.push_back (std::log (juce::jlimit (30.0, 16000.0, (double) params[(size_t) b].freq->load())));
+    std::sort (pts.begin(), pts.end());
+
+    double best = 0.0, at = std::log (1000.0);
+    for (size_t i = 1; i < pts.size(); ++i)
+        if (pts[i] - pts[i - 1] > best + 1e-9)
+        {
+            best = pts[i] - pts[i - 1];
+            at = 0.5 * (pts[i] + pts[i - 1]);
+        }
+
+    if (pts.size() == 2)
+        at = std::log (1000.0); // nothing used: start in the middle
+
+    // round to 2 significant digits so the readout looks tidy (e.g. 140 Hz, 4.5 kHz)
+    const double f = std::exp (at);
+    const double mag = std::pow (10.0, std::floor (std::log10 (f)) - 1.0);
+    return (float) (std::round (f / mag) * mag);
+}
+
+void TMDynamicEQAudioProcessor::setParamFromUi (const juce::String& id, float value)
+{
+    if (auto* p = apvts.getParameter (id))
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->convertTo0to1 (value));
+        p->endChangeGesture();
+    }
+}
+
+int TMDynamicEQAudioProcessor::addBand (float freqHz, float gainDb)
+{
+    int slot = -1;
+    for (int b = 0; b < numBands && slot < 0; ++b)
+        if (! isBandUsed (b))
+            slot = b;
+    if (slot < 0)
+        return -1;
+
+    juce::ignoreUnused (apvts.copyState()); // earlier edits stay in their own undo step
+    undoManager.beginNewTransaction ("Add band");
+
+    // fresh band: every setting back to its default, then the requested position
+    for (const char* name : { pid::type, pid::q, pid::threshold, pid::ratio, pid::attack,
+                              pid::release, pid::range, pid::mode })
+        if (auto* p = apvts.getParameter (bandParamID (slot, name)))
+            setParamFromUi (p->getParameterID(), p->convertFrom0to1 (p->getDefaultValue()));
+
+    setParamFromUi (bandParamID (slot, pid::type), (float) bell);
+    setParamFromUi (bandParamID (slot, pid::q), 1.0f);
+    setParamFromUi (bandParamID (slot, pid::freq), juce::jlimit (ranges::freqMin, ranges::freqMax, std::round (freqHz)));
+    setParamFromUi (bandParamID (slot, pid::gain), juce::jlimit (ranges::gainMin, ranges::gainMax, std::round (gainDb * 10.0f) / 10.0f));
+    setParamFromUi (bandParamID (slot, pid::enable), 1.0f);
+    setParamFromUi (bandParamID (slot, pid::used), 1.0f);
+
+    // push the values into the state tree now so all of them land in this undo step
+    // (APVTS otherwise flushes on its timer, possibly after another transaction began)
+    juce::ignoreUnused (apvts.copyState());
+    undoManager.beginNewTransaction();
+    return slot;
+}
+
+void TMDynamicEQAudioProcessor::removeBand (int band)
+{
+    if (! isBandUsed (band))
+        return;
+
+    juce::ignoreUnused (apvts.copyState());
+    undoManager.beginNewTransaction ("Remove band");
+    setParamFromUi (bandParamID (band, pid::used), 0.0f);
+    juce::ignoreUnused (apvts.copyState());
+    undoManager.beginNewTransaction();
 }
 
 juce::AudioProcessorEditor* TMDynamicEQAudioProcessor::createEditor()

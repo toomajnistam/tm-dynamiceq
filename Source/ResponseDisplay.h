@@ -11,7 +11,9 @@ namespace tmdeq
     spectrum analyzer (FFT 4096, Hann, 0..-90 dBFS), static + live (dynamic) EQ curves
     and draggable band nodes.
 
-    Mouse: drag node = freq/gain, wheel = Q, double-click node = toggle enable, click = select.
+    Mouse: drag node = freq/gain (shift = fine), wheel = Q, double-click node = bypass,
+    click = select, right-click node = menu (Bypass / Remove), double-click empty area = add band.
+    Hovering or dragging a node shows its frequency and gain next to it.
 */
 class ResponseDisplay : public juce::Component
 {
@@ -23,6 +25,11 @@ public:
 
     void setSelectedBand (int b);
     std::function<void (int)> onBandSelected;
+    /** Called after a band was added (double-click) or removed (menu) from the graph. */
+    std::function<void (int)> onBandAdded, onBandRemoved;
+
+    /** Snapshot / test hook: show band b as hovered (dragging = also the drag guide). -1 = off. */
+    void previewNodeReadout (int b, bool dragging);
 
     void paint (juce::Graphics&) override;
     void resized() override;
@@ -30,6 +37,7 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override;
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
@@ -38,7 +46,7 @@ public:
 private:
     struct BandView
     {
-        bool enabled;
+        bool used, enabled;
         int type;
         double freq, gain, q, dyn, range;
     };
@@ -46,8 +54,9 @@ private:
     TMDynamicEQAudioProcessor& proc;
     juce::Rectangle<float> plot;
     int selected = 0;
-    int dragBand = -1;
-    juce::Point<float> dragOffset;
+    int dragBand = -1, hoverBand = -1;
+    bool previewDrag = false;
+    juce::Point<float> dragNode, lastMouse; // node position being dragged (component coords)
 
     std::array<BandView, numBands> readBands() const;
     juce::RangedAudioParameter* param (int band, const char* name) const;
@@ -75,6 +84,9 @@ private:
     void drawSpectrum (juce::Graphics&);
     void drawCurves (juce::Graphics&, const std::array<BandView, numBands>&);
     void drawNodes (juce::Graphics&, const std::array<BandView, numBands>&);
+    void drawReadout (juce::Graphics&, const std::array<BandView, numBands>&);
+    void showNodeMenu (int band);
+    void setHover (int b);
 };
 
 } // namespace tmdeq

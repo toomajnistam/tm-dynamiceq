@@ -92,7 +92,8 @@ std::array<ResponseDisplay::BandView, numBands> ResponseDisplay::readBands() con
     for (int b = 0; b < numBands; ++b)
     {
         auto& v = out[(size_t) b];
-        v.enabled = raw (b, pid::enable) > 0.5;
+        v.used    = raw (b, pid::used) > 0.5;
+        v.enabled = v.used && raw (b, pid::enable) > 0.5;
         v.type    = juce::jlimit (0, 2, (int) std::lround (raw (b, pid::type)));
         v.freq    = raw (b, pid::freq);
         v.gain    = raw (b, pid::gain);
@@ -117,6 +118,8 @@ int ResponseDisplay::hitTestNode (juce::Point<float> p) const
     for (int k = 0; k < numBands; ++k)
     {
         const int b = (selected + k) % numBands;
+        if (! bands[(size_t) b].used)
+            continue;
         const float d = nodePos (bands[(size_t) b]).getDistanceSquaredFrom (p);
         if (d < bestD)
         {
@@ -128,14 +131,38 @@ int ResponseDisplay::hitTestNode (juce::Point<float> p) const
 }
 
 //============================================================================== mouse
+void ResponseDisplay::setHover (int b)
+{
+    if (b != hoverBand)
+    {
+        hoverBand = b;
+        repaint();
+    }
+}
+
+void ResponseDisplay::previewNodeReadout (int b, bool dragging)
+{
+    hoverBand = b;
+    previewDrag = dragging && b >= 0;
+    repaint();
+}
+
 void ResponseDisplay::mouseMove (const juce::MouseEvent& e)
 {
-    setMouseCursor (hitTestNode (e.position) >= 0 ? juce::MouseCursor::PointingHandCursor
-                                                  : juce::MouseCursor::NormalCursor);
+    const int b = hitTestNode (e.position);
+    setHover (b);
+    setMouseCursor (b >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+}
+
+void ResponseDisplay::mouseExit (const juce::MouseEvent&)
+{
+    if (dragBand < 0)
+        setHover (-1);
 }
 
 void ResponseDisplay::mouseDown (const juce::MouseEvent& e)
 {
+    previewDrag = false;
     const int b = hitTestNode (e.position);
     if (b < 0)
         return;
@@ -147,9 +174,17 @@ void ResponseDisplay::mouseDown (const juce::MouseEvent& e)
             onBandSelected (b);
     }
 
+    if (e.mods.isPopupMenu())
+    {
+        showNodeMenu (b);
+        return;
+    }
+
     const auto bands = readBands();
-    dragOffset = nodePos (bands[(size_t) b]) - e.position;
+    dragNode = nodePos (bands[(size_t) b]);
+    lastMouse = e.position;
     dragBand = b;
+    hoverBand = b;
 
     proc.undoManager.beginNewTransaction();
     if (auto* p = param (b, pid::freq)) p->beginChangeGesture();
@@ -162,15 +197,22 @@ void ResponseDisplay::mouseDrag (const juce::MouseEvent& e)
     if (dragBand < 0)
         return;
 
-    const auto pos = e.position + dragOffset;
-    const double f = std::floor (juce::jlimit (fMin, fMax, xToFreq (pos.x)) + 0.5);
-    const double gdb = std::floor (juce::jlimit ((double) ranges::gainMin, (double) ranges::gainMax, yToDb (pos.y)) * 10.0 + 0.5) / 10.0;
+    // relative movement; shift = fine adjust (1/8 speed)
+    const float speed = e.mods.isShiftDown() ? 0.125f : 1.0f;
+    dragNode += (e.position - lastMouse) * speed;
+    lastMouse = e.position;
+    dragNode.x = juce::jlimit (plot.getX(), plot.getRight(), dragNode.x);
+    dragNode.y = juce::jlimit (dbToY (ranges::gainMax), dbToY (ranges::gainMin), dragNode.y);
+
+    const double f = std::floor (juce::jlimit (fMin, fMax, xToFreq (dragNode.x)) + 0.5);
+    const double gdb = std::floor (juce::jlimit ((double) ranges::gainMin, (double) ranges::gainMax, yToDb (dragNode.y)) * 10.0 + 0.5) / 10.0;
 
     setParam (param (dragBand, pid::freq), (float) f);
     setParam (param (dragBand, pid::gain), (float) gdb);
+    repaint();
 }
 
-void ResponseDisplay::mouseUp (const juce::MouseEvent&)
+void ResponseDisplay::mouseUp (const juce::MouseEvent& e)
 {
     if (dragBand < 0)
         return;
@@ -178,13 +220,30 @@ void ResponseDisplay::mouseUp (const juce::MouseEvent&)
     if (auto* p = param (dragBand, pid::freq)) p->endChangeGesture();
     if (auto* p = param (dragBand, pid::gain)) p->endChangeGesture();
     dragBand = -1;
+    setHover (hitTestNode (e.position));
+    repaint();
 }
 
 void ResponseDisplay::mouseDoubleClick (const juce::MouseEvent& e)
 {
     const int b = hitTestNode (e.position);
     if (b < 0)
+    {
+        // empty graph area: add a band right there
+        if (! plot.contains (e.position) || e.mods.isPopupMenu())
+            return;
+        const auto f = (float) juce::jlimit (fMin, fMax, xToFreq (e.position.x));
+        const auto gdb = (float) juce::jlimit ((double) ranges::gainMin, (double) ranges::gainMax, yToDb (e.position.y));
+        const int nb = proc.addBand (f, gdb);
+        if (nb >= 0)
+        {
+            selected = nb;
+            hoverBand = nb;
+            if (onBandAdded)
+                onBandAdded (nb);
+        }
         return;
+    }
 
     if (auto* p = param (b, pid::enable))
     {
@@ -196,6 +255,42 @@ void ResponseDisplay::mouseDoubleClick (const juce::MouseEvent& e)
     }
 }
 
+void ResponseDisplay::showNodeMenu (int b)
+{
+    const bool on = proc.apvts.getRawParameterValue (bandParamID (b, pid::enable))->load() > 0.5f;
+    juce::PopupMenu m;
+    m.addSectionHeader ("Band " + juce::String (b + 1));
+    m.addItem (1, "Bypass", true, ! on);
+    m.addItem (2, "Remove");
+
+    juce::Component::SafePointer<ResponseDisplay> safe (this);
+    m.showMenuAsync (juce::PopupMenu::Options().withMousePosition(),
+                     [safe, b] (int result)
+                     {
+                         if (safe == nullptr)
+                             return;
+                         auto& self = *safe;
+                         if (result == 1)
+                         {
+                             if (auto* p = self.param (b, pid::enable))
+                             {
+                                 self.proc.undoManager.beginNewTransaction();
+                                 p->beginChangeGesture();
+                                 p->setValueNotifyingHost (p->getValue() > 0.5f ? 0.0f : 1.0f);
+                                 p->endChangeGesture();
+                             }
+                         }
+                         else if (result == 2)
+                         {
+                             self.proc.removeBand (b);
+                             self.hoverBand = -1;
+                             if (self.onBandRemoved)
+                                 self.onBandRemoved (b);
+                             self.repaint();
+                         }
+                     });
+}
+
 void ResponseDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
     int b = hitTestNode (e.position);
@@ -203,7 +298,7 @@ void ResponseDisplay::mouseWheelMove (const juce::MouseEvent& e, const juce::Mou
         b = selected;
 
     auto* p = param (b, pid::q);
-    if (p == nullptr || juce::exactlyEqual (w.deltaY, 0.0f))
+    if (p == nullptr || ! proc.isBandUsed (b) || juce::exactlyEqual (w.deltaY, 0.0f))
         return;
 
     // ~one wheel notch = x1.15 (as in the JSFX)
@@ -290,6 +385,65 @@ void ResponseDisplay::paint (juce::Graphics& g)
         drawCurves (g, bands);
     }
     drawNodes (g, bands);
+    drawReadout (g, bands);
+}
+
+// Frequency / gain label next to the hovered or dragged node, plus a guide line while dragging.
+void ResponseDisplay::drawReadout (juce::Graphics& g, const std::array<BandView, numBands>& bands)
+{
+    const int b = dragBand >= 0 ? dragBand : hoverBand;
+    if (b < 0 || b >= numBands || ! bands[(size_t) b].used)
+        return;
+
+    const auto& v = bands[(size_t) b];
+    const auto c = theme::band (b);
+    const auto pos = nodePos (v);
+    const float r = 13.0f;
+
+    if (dragBand >= 0 || previewDrag)
+    {
+        // thin vertical guide from the node down to the frequency axis
+        const float gx = std::round (pos.x) + 0.5f;
+        juce::ColourGradient guide (c.withAlpha (0.75f), gx, pos.y + r,
+                                    c.withAlpha (0.25f), gx, plot.getBottom() + 4.0f, false);
+        g.setGradientFill (guide);
+        g.fillRect (gx - 0.5f, pos.y + r, 1.0f, juce::jmax (0.0f, plot.getBottom() + 4.0f - (pos.y + r)));
+        g.setColour (c);
+        g.fillEllipse (juce::Rectangle<float> (5.0f, 5.0f).withCentre ({ gx, plot.getBottom() }));
+    }
+
+    const auto freqTxt = formatFreq (juce::jlimit (fMin, fMax, v.freq));
+    const auto gainTxt = formatDb (v.gain);
+
+    const auto f1 = fonts::get (14.0f, 2);
+    const auto f2 = fonts::get (12.0f, 1);
+    const float w = juce::jmax (juce::GlyphArrangement::getStringWidth (f1, freqTxt),
+                                juce::GlyphArrangement::getStringWidth (f2, gainTxt)) + 22.0f;
+    const float h = 40.0f;
+
+    // beside the node (right, or left near the right edge) so it never covers the node,
+    // its live-gain marker or the drag guide; always kept inside the component
+    auto box = juce::Rectangle<float> (w, h).withCentre ({ pos.x + r + 12.0f + w * 0.5f, pos.y - r * 0.6f });
+    if (box.getRight() > plot.getRight() - 2.0f)
+        box.setX (pos.x - r - 12.0f - w);
+    const auto area = getLocalBounds().toFloat().reduced (4.0f);
+    box.setX (juce::jlimit (area.getX(), area.getRight() - box.getWidth(), box.getX()));
+    box.setY (juce::jlimit (area.getY(), area.getBottom() - box.getHeight(), box.getY()));
+
+    g.setColour (juce::Colours::black.withAlpha (0.35f));
+    g.fillRoundedRectangle (box.translated (0.0f, 2.0f), 8.0f);
+    g.setColour (juce::Colour (0xf01b1e25));
+    g.fillRoundedRectangle (box, 8.0f);
+    g.setColour (c.withAlpha (0.8f));
+    g.drawRoundedRectangle (box.reduced (0.5f), 8.0f, 1.2f);
+
+    auto inner = box.reduced (10.0f, 4.0f);
+    g.setColour (theme::text);
+    g.setFont (f1);
+    g.drawText (freqTxt, inner.removeFromTop (17.0f), juce::Justification::centred);
+    g.setColour (c.brighter (0.25f));
+    g.setFont (f2);
+    g.drawText (gainTxt, inner.removeFromTop (15.0f), juce::Justification::centred);
 }
 
 void ResponseDisplay::drawGrid (juce::Graphics& g)
@@ -421,7 +575,7 @@ void ResponseDisplay::drawCurves (juce::Graphics& g, const std::array<BandView, 
         double sv = 0.0, lv = 0.0;
         for (const auto& b : bands)
         {
-            if (! b.enabled)
+            if (! b.enabled) // unused or bypassed
                 continue;
             const double fc = juce::jmin (juce::jmax (b.freq, 10.0), sr * 0.49);
             sv += responseDb (f, b.type, fc, b.q, b.gain, sr);
@@ -481,6 +635,9 @@ void ResponseDisplay::drawNodes (juce::Graphics& g, const std::array<BandView, n
         const auto c = theme::band (b);
         const auto pos = nodePos (v);
         const bool sel = b == selected;
+
+        if (! v.used)
+            continue;
 
         if (! v.enabled)
         {

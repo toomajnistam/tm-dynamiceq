@@ -18,8 +18,15 @@ public:
     void resized() override;
     void tick();
     void selectBand (int b);
+    ResponseDisplay& getDisplay() { return display; }
 
 private:
+    void addBandFromUi();
+    void removeSelectedBand();
+    void selectFallbackBand();
+    void layoutBandRow();
+    void updateBandControlsEnabled();
+
     TMDynamicEQAudioProcessor& proc;
     juce::AudioProcessorValueTreeState& apvts;
     int band = 0;
@@ -31,6 +38,7 @@ private:
 
     BandPills pills;
     PowerButton power;
+    RemoveButton removeButton;
     SegmentedControl typeSeg { { "Bell", "Low Shelf", "High Shelf" } };
     ToggleSwitch modeSwitch;
 
@@ -43,6 +51,8 @@ private:
     StereoMeter outMeter;
 
     juce::Rectangle<int> bottomPanel, outPanel;
+    bool controlsEnabled = true;
+    juce::TooltipWindow tooltipWindow { this, 700 };
 };
 } // namespace tmdeq
 
@@ -57,6 +67,7 @@ public:
 
     /** One UI frame (meters, analyzer, repaint). Public so the snapshot tool can drive it. */
     void tick() { view.tick(); }
+    tmdeq::MainView& getView() { return view; }
 
 private:
     void timerCallback() override { tick(); }

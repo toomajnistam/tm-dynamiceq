@@ -22,7 +22,7 @@ private:
 };
 
 /** Base for small custom controls bound to one (choice/bool) parameter. */
-class ParamControl : public juce::Component
+class ParamControl : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     void attach (juce::RangedAudioParameter* p, juce::UndoManager* um);
@@ -66,20 +66,47 @@ public:
     void mouseDown (const juce::MouseEvent&) override;
 };
 
-/** Band selector pills 1..4. Selection is UI state, enabled state is read from apvts. */
-class BandPills : public juce::Component
+/** Band selector: one numbered pill per used band, then a "+" pill that adds a band.
+    Selection is UI state; used / enabled state is read from apvts. */
+class BandPills : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     explicit BandPills (juce::AudioProcessorValueTreeState& s);
     void setSelected (int b) { selected = b; repaint(); }
     std::function<void (int)> onSelect;
+    std::function<void()> onAdd;
+
+    /** Width needed for the current set of used bands (+ the add pill if a slot is free). */
+    int getIdealWidth() const;
+    /** Re-reads which bands are used; returns true when that changed. */
+    bool refreshUsed();
+
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
+
+    static constexpr int pillW = 26, pad = 3;
 
 private:
     juce::AudioProcessorValueTreeState& apvts;
     int selected = 0;
-    juce::Rectangle<float> pill (int i) const;
+    int hover = -2; // band index, -1 = add pill, -2 = none
+    juce::Array<int> used;
+    bool canAdd() const { return used.size() < numBands; }
+    juce::Rectangle<float> pill (int slot) const; // slot = position in the row
+};
+
+/** Small round "x" button (remove the selected band). */
+class RemoveButton : public juce::Button
+{
+public:
+    RemoveButton() : juce::Button ("Remove band") {}
+    void setAccent (juce::Colour c) { accent = c; repaint(); }
+    void paintButton (juce::Graphics&, bool highlighted, bool down) override;
+
+private:
+    juce::Colour accent { theme::teal };
 };
 
 /** Slim vertical bar meter: value 0..1 with optional marker line (0..1, <0 = none). */

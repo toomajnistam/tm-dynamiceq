@@ -163,13 +163,34 @@ void PowerButton::mouseDown (const juce::MouseEvent&)
 }
 
 //============================================================================== BandPills
-BandPills::BandPills (juce::AudioProcessorValueTreeState& s) : apvts (s) {}
-
-juce::Rectangle<float> BandPills::pill (int i) const
+BandPills::BandPills (juce::AudioProcessorValueTreeState& s) : apvts (s)
 {
-    const auto r = getLocalBounds().toFloat().reduced (3.0f);
-    const float w = r.getWidth() / (float) numBands;
-    return juce::Rectangle<float> (r.getX() + w * (float) i, r.getY(), w, r.getHeight()).reduced (2.0f, 0.0f);
+    refreshUsed();
+}
+
+bool BandPills::refreshUsed()
+{
+    juce::Array<int> now;
+    for (int b = 0; b < numBands; ++b)
+        if (apvts.getRawParameterValue (bandParamID (b, pid::used))->load() > 0.5f)
+            now.add (b);
+    if (now == used)
+        return false;
+    used = now;
+    repaint();
+    return true;
+}
+
+int BandPills::getIdealWidth() const
+{
+    const int n = used.size() + (canAdd() ? 1 : 0);
+    return juce::jmax (1, n) * pillW + 2 * pad;
+}
+
+juce::Rectangle<float> BandPills::pill (int slot) const
+{
+    const auto r = getLocalBounds().toFloat().reduced ((float) pad);
+    return juce::Rectangle<float> (r.getX() + (float) (pillW * slot), r.getY(), (float) pillW, r.getHeight()).reduced (2.0f, 0.0f);
 }
 
 void BandPills::paint (juce::Graphics& g)
@@ -180,43 +201,106 @@ void BandPills::paint (juce::Graphics& g)
     g.setColour (juce::Colours::white.withAlpha (0.06f));
     g.drawRoundedRectangle (r, r.getHeight() * 0.5f, 1.0f);
 
-    for (int i = 0; i < numBands; ++i)
+    for (int k = 0; k < used.size(); ++k)
     {
-        const auto p = pill (i);
+        const int i = used[k];
+        const auto p = pill (k);
         const bool sel = i == selected;
         const bool enabled = apvts.getRawParameterValue (bandParamID (i, pid::enable))->load() > 0.5f;
         const auto c = theme::band (i);
+        const float rad = p.getHeight() * 0.5f;
 
         if (sel)
         {
             g.setColour (c.withAlpha (0.25f));
-            g.fillRoundedRectangle (p.expanded (2.0f), p.getHeight() * 0.5f + 2.0f);
+            g.fillRoundedRectangle (p.expanded (2.0f), rad + 2.0f);
             g.setColour (enabled ? c : c.withSaturation (0.25f).darker (0.4f));
-            g.fillRoundedRectangle (p, p.getHeight() * 0.5f);
+            g.fillRoundedRectangle (p, rad);
         }
         else
         {
-            g.setColour (juce::Colour (0xff2b2f37));
-            g.fillRoundedRectangle (p, p.getHeight() * 0.5f);
-            g.setColour (c.withAlpha (enabled ? 0.5f : 0.15f));
-            g.drawRoundedRectangle (p.reduced (0.5f), p.getHeight() * 0.5f, 1.0f);
+            g.setColour (juce::Colour (hover == i ? 0xff353a44 : 0xff2b2f37));
+            g.fillRoundedRectangle (p, rad);
+            g.setColour (c.withAlpha (enabled ? 0.65f : 0.18f));
+            g.drawRoundedRectangle (p.reduced (0.5f), rad, 1.2f);
         }
 
-        g.setColour (sel ? juce::Colour (0xff15171c) : (enabled ? theme::text : theme::textFaint));
+        g.setColour (sel ? juce::Colour (0xff15171c) : (enabled ? c.brighter (0.2f) : theme::textFaint));
         g.setFont (fonts::get (13.0f, 2));
         g.drawText (juce::String (i + 1), p, juce::Justification::centred);
+    }
+
+    if (canAdd())
+    {
+        const auto p = pill (used.size());
+        const bool hot = hover == -1;
+        g.setColour (juce::Colours::white.withAlpha (hot ? 0.10f : 0.04f));
+        g.fillRoundedRectangle (p, p.getHeight() * 0.5f);
+        g.setColour (juce::Colours::white.withAlpha (hot ? 0.45f : 0.22f));
+        g.drawRoundedRectangle (p.reduced (0.5f), p.getHeight() * 0.5f, 1.0f);
+
+        const auto c = p.getCentre();
+        const float s = 4.5f;
+        g.setColour (hot ? theme::text : theme::textDim);
+        g.drawLine (c.x - s, c.y, c.x + s, c.y, 1.7f);
+        g.drawLine (c.x, c.y - s, c.x, c.y + s, 1.7f);
     }
 }
 
 void BandPills::mouseDown (const juce::MouseEvent& e)
 {
-    for (int i = 0; i < numBands; ++i)
-        if (pill (i).expanded (2.0f).contains (e.position))
+    for (int k = 0; k < used.size(); ++k)
+        if (pill (k).expanded (2.0f).contains (e.position))
         {
             if (onSelect)
-                onSelect (i);
+                onSelect (used[k]);
             return;
         }
+
+    if (canAdd() && pill (used.size()).expanded (2.0f).contains (e.position) && onAdd)
+        onAdd();
+}
+
+void BandPills::mouseMove (const juce::MouseEvent& e)
+{
+    int h = -2;
+    for (int k = 0; k < used.size(); ++k)
+        if (pill (k).expanded (2.0f).contains (e.position))
+            h = used[k];
+    if (h == -2 && canAdd() && pill (used.size()).expanded (2.0f).contains (e.position))
+        h = -1;
+
+    if (h != hover)
+    {
+        hover = h;
+        setTooltip (h == -1 ? "Add band" : (h >= 0 ? "Band " + juce::String (h + 1) : juce::String()));
+        setMouseCursor (h != -2 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+}
+
+void BandPills::mouseExit (const juce::MouseEvent&)
+{
+    hover = -2;
+    repaint();
+}
+
+//============================================================================== RemoveButton
+void RemoveButton::paintButton (juce::Graphics& g, bool highlighted, bool down)
+{
+    const auto r = getLocalBounds().toFloat().reduced (1.5f);
+    const auto c = isEnabled() ? (highlighted ? theme::text : theme::textDim) : theme::textFaint.withAlpha (0.5f);
+
+    g.setColour (juce::Colours::black.withAlpha (down ? 0.5f : 0.35f));
+    g.fillEllipse (r);
+    g.setColour ((highlighted ? juce::Colour (0xffff5a5f) : juce::Colours::white).withAlpha (highlighted ? 0.7f : 0.14f));
+    g.drawEllipse (r.reduced (0.5f), 1.0f);
+
+    const auto ctr = r.getCentre();
+    const float s = r.getWidth() * 0.17f;
+    g.setColour (c);
+    g.drawLine (ctr.x - s, ctr.y - s, ctr.x + s, ctr.y + s, 1.6f);
+    g.drawLine (ctr.x - s, ctr.y + s, ctr.x + s, ctr.y - s, 1.6f);
 }
 
 //============================================================================== SlimMeter

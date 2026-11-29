@@ -8,7 +8,7 @@
 #include <vector>
 
 /**
-    TM Dynamic EQ: 4-band dynamic EQ, zero latency.
+    TM Dynamic EQ: dynamic EQ with up to 8 bands (added / removed in the UI), zero latency.
     DSP is a 1:1 port of TM_DynamicEQ.jsfx v0.3.1 (@sample section), run in double precision
     like EEL2, with parameter smoothing added for Freq / Gain / Q / Output gain.
 */
@@ -61,9 +61,21 @@ public:
     /** Band selected in the editor (kept here so it survives editor close/reopen). */
     std::atomic<int> uiSelectedBand { 0 };
 
+    //============================================================================== bands (message thread)
+    bool isBandUsed (int band) const;
+    int getNumUsedBands() const;
+    /** A frequency (Hz) in the widest free gap between the used bands (log scale). */
+    float findFreeFrequency() const;
+    /** Activates the first free slot as a fresh band at freq / gain (one undo step).
+        Returns the band index, or -1 when all slots are used. */
+    int addBand (float freqHz, float gainDb = 0.0f);
+    /** Deactivates a band (one undo step). */
+    void removeBand (int band);
+
 private:
     struct BandParams
     {
+        std::atomic<float>* used = nullptr;
         std::atomic<float>* enable = nullptr;
         std::atomic<float>* type = nullptr;
         std::atomic<float>* freq = nullptr;
@@ -87,6 +99,7 @@ private:
 
     std::array<BandParams, tmdeq::numBands> params;
     std::array<BandState, tmdeq::numBands> state;
+    std::array<bool, tmdeq::numBands> wasActive {}; // audio thread: band was processed last block
     std::atomic<float>* outGainParam = nullptr;
     std::atomic<float>* analyzerParam = nullptr;
 
@@ -102,6 +115,7 @@ private:
     juce::AbstractFifo analyzerFifo { analyzerFifoSize };
     std::vector<float> analyzerBuffer;
     void pushAnalyzer (const float* data, int num);
+    void setParamFromUi (const juce::String& id, float value);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TMDynamicEQAudioProcessor)
 };

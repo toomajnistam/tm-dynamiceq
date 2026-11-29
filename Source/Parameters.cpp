@@ -24,9 +24,7 @@ namespace
 
     juce::String freqToText (float v, int)
     {
-        if (v < 1000.0f)
-            return juce::String (juce::roundToInt (v)) + " Hz";
-        return juce::String (v / 1000.0f, v < 10000.0f ? 2 : 1) + " kHz";
+        return formatFreq ((double) v);
     }
 
     float textToFreq (const juce::String& t)
@@ -39,7 +37,7 @@ namespace
 
     juce::String signedDb (float v, int)
     {
-        return (v > 0.04f ? "+" : "") + juce::String (v, 1) + " dB";
+        return formatDb ((double) v);
     }
 
     float parseNumber (const juce::String& t)
@@ -53,10 +51,10 @@ namespace
                                                            juce::NormalisableRange<float> range, float def,
                                                            std::function<juce::String (float, int)> toText,
                                                            std::function<float (const juce::String&)> fromText,
-                                                           const juce::String& label)
+                                                           const juce::String& label, int versionHint = 1)
     {
         return std::make_unique<juce::AudioParameterFloat> (
-            juce::ParameterID { id, 1 }, name, range, def,
+            juce::ParameterID { id, versionHint }, name, range, def,
             Attr().withLabel (label)
                   .withStringFromValueFunction (std::move (toText))
                   .withValueFromStringFunction (std::move (fromText)));
@@ -72,49 +70,54 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
     {
         const auto pre = "B" + juce::String (b + 1) + " ";
         const auto& d = bandDefaults[b];
+        // AU version hints: params that did not exist in v0.1.0 get hint 2
+        const int ver = b < numLegacyBands ? 1 : 2;
 
         auto group = std::make_unique<juce::AudioProcessorParameterGroup> (
             "band" + juce::String (b + 1), "Band " + juce::String (b + 1), "|");
 
         group->addChild (std::make_unique<juce::AudioParameterBool> (
-            juce::ParameterID { bandParamID (b, pid::enable), 1 }, pre + "Enable", true));
+            juce::ParameterID { bandParamID (b, pid::used), 2 }, pre + "Used", b == 0));
+
+        group->addChild (std::make_unique<juce::AudioParameterBool> (
+            juce::ParameterID { bandParamID (b, pid::enable), ver }, pre + "Enable", true));
 
         group->addChild (std::make_unique<juce::AudioParameterChoice> (
-            juce::ParameterID { bandParamID (b, pid::type), 1 }, pre + "Type",
+            juce::ParameterID { bandParamID (b, pid::type), ver }, pre + "Type",
             juce::StringArray { "Bell", "Low Shelf", "High Shelf" }, d.type));
 
         group->addChild (floatParam (bandParamID (b, pid::freq), pre + "Freq",
-                                     logRange (freqMin, freqMax, 1.0f), d.freq, freqToText, textToFreq, "Hz"));
+                                     logRange (freqMin, freqMax, 1.0f), d.freq, freqToText, textToFreq, "Hz", ver));
 
         group->addChild (floatParam (bandParamID (b, pid::gain), pre + "Gain",
-                                     linRange (gainMin, gainMax, 0.1f), 0.0f, signedDb, parseNumber, "dB"));
+                                     linRange (gainMin, gainMax, 0.1f), 0.0f, signedDb, parseNumber, "dB", ver));
 
         group->addChild (floatParam (bandParamID (b, pid::q), pre + "Q",
                                      logRange (qMin, qMax, 0.01f), d.q,
-                                     [] (float v, int) { return juce::String (v, 2); }, parseNumber, ""));
+                                     [] (float v, int) { return juce::String (v, 2); }, parseNumber, "", ver));
 
         group->addChild (floatParam (bandParamID (b, pid::threshold), pre + "Threshold",
                                      linRange (thrMin, thrMax, 0.1f), thrDef,
-                                     [] (float v, int) { return juce::String (v, 1) + " dB"; }, parseNumber, "dB"));
+                                     [] (float v, int) { return juce::String (v, 1) + " dB"; }, parseNumber, "dB", ver));
 
         group->addChild (floatParam (bandParamID (b, pid::ratio), pre + "Ratio",
                                      logRange (ratioMin, ratioMax, 0.1f), ratioDef,
-                                     [] (float v, int) { return juce::String (v, 1) + ":1"; }, parseNumber, ""));
+                                     [] (float v, int) { return juce::String (v, 1) + ":1"; }, parseNumber, "", ver));
 
         group->addChild (floatParam (bandParamID (b, pid::attack), pre + "Attack",
                                      logRange (attMin, attMax, 0.1f), attDef,
-                                     [] (float v, int) { return juce::String (v, 1) + " ms"; }, parseNumber, "ms"));
+                                     [] (float v, int) { return juce::String (v, 1) + " ms"; }, parseNumber, "ms", ver));
 
         group->addChild (floatParam (bandParamID (b, pid::release), pre + "Release",
                                      logRange (relMin, relMax, 1.0f), relDef,
-                                     [] (float v, int) { return juce::String (juce::roundToInt (v)) + " ms"; }, parseNumber, "ms"));
+                                     [] (float v, int) { return juce::String (juce::roundToInt (v)) + " ms"; }, parseNumber, "ms", ver));
 
         group->addChild (floatParam (bandParamID (b, pid::range), pre + "Range",
                                      linRange (rangeMin, rangeMax, 0.1f), rangeDef,
-                                     [] (float v, int) { return juce::String (v, 1) + " dB"; }, parseNumber, "dB"));
+                                     [] (float v, int) { return juce::String (v, 1) + " dB"; }, parseNumber, "dB", ver));
 
         group->addChild (std::make_unique<juce::AudioParameterChoice> (
-            juce::ParameterID { bandParamID (b, pid::mode), 1 }, pre + "Mode",
+            juce::ParameterID { bandParamID (b, pid::mode), ver }, pre + "Mode",
             juce::StringArray { "Cut", "Boost" }, modeCut));
 
         layout.add (std::move (group));

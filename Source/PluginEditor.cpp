@@ -19,6 +19,8 @@ namespace
     // bottom panel layout (relative to the panel)
     constexpr int row1Y = 14, rowH = 30, row2Y = 58, knobW = 104, knobH = 98;
     constexpr int knobX[] = { 34, 138, 242, 372, 512, 616, 720, 824 };
+    // band row: pills (up to 8 + "+") | power | remove, then TYPE at typeX
+    constexpr int typeX = 470, typeW = 280;
     constexpr int dividerX = 358, inMeterX = 478, grMeterX = 490, meterW = 7;
 }
 
@@ -39,9 +41,17 @@ MainView::MainView (TMDynamicEQAudioProcessor& p)
     analyzerSeg.setAccent (theme::teal);
     analyzerSeg.attach (apvts.getParameter (pid::analyzer), &proc.undoManager);
 
+    display.onBandAdded = [this] (int b) { selectBand (b); };
+    display.onBandRemoved = [this] (int) { selectFallbackBand(); };
+
     addAndMakeVisible (pills);
     pills.onSelect = [this] (int b) { selectBand (b); };
+    pills.onAdd = [this] { addBandFromUi(); };
     addAndMakeVisible (power);
+    power.setTooltip ("Bypass band");
+    addAndMakeVisible (removeButton);
+    removeButton.setTooltip ("Remove band");
+    removeButton.onClick = [this] { removeSelectedBand(); };
     addAndMakeVisible (typeSeg);
     addAndMakeVisible (modeSwitch);
 
@@ -64,6 +74,77 @@ MainView::MainView (TMDynamicEQAudioProcessor& p)
 
     setSize (designW, designH); // after all children exist (triggers resized())
     selectBand (proc.uiSelectedBand.load());
+    if (! proc.isBandUsed (band))
+        selectFallbackBand();
+}
+
+void MainView::addBandFromUi()
+{
+    const int nb = proc.addBand (proc.findFreeFrequency(), 0.0f);
+    if (nb >= 0)
+    {
+        pills.refreshUsed();
+        layoutBandRow();
+        selectBand (nb);
+    }
+}
+
+void MainView::removeSelectedBand()
+{
+    proc.removeBand (band);
+    selectFallbackBand();
+}
+
+void MainView::selectFallbackBand()
+{
+    pills.refreshUsed();
+    layoutBandRow();
+    if (proc.isBandUsed (band))
+        return;
+
+    // the nearest used band below the removed one, else the first used one
+    int next = -1;
+    for (int b = band - 1; b >= 0 && next < 0; --b)
+        if (proc.isBandUsed (b))
+            next = b;
+    for (int b = 0; b < numBands && next < 0; ++b)
+        if (proc.isBandUsed (b))
+            next = b;
+
+    if (next >= 0)
+        selectBand (next);
+    else
+        updateBandControlsEnabled(); // no band left: dim the band controls
+}
+
+void MainView::updateBandControlsEnabled()
+{
+    const bool en = proc.isBandUsed (band);
+    if (en == controlsEnabled)
+        return;
+    controlsEnabled = en;
+
+    juce::Component* comps[] = { &power, &removeButton, &typeSeg, &modeSwitch, &inMeter, &grMeter };
+    for (auto* c : comps)
+    {
+        c->setEnabled (en);
+        c->setAlpha (en ? 1.0f : 0.3f);
+    }
+    for (auto& k : knobs)
+    {
+        k->setEnabled (en);
+        k->setAlpha (en ? 1.0f : 0.3f);
+    }
+    repaint (bottomPanel);
+}
+
+void MainView::layoutBandRow()
+{
+    const int bx = bottomPanel.getX(), by = bottomPanel.getY();
+    const int pw = pills.getIdealWidth();
+    pills.setBounds (bx + 78, by + row1Y, pw, rowH);
+    power.setBounds (pills.getRight() + 10, by + row1Y + 1, 28, 28);
+    removeButton.setBounds (power.getRight() + 6, by + row1Y + 3, 24, 24);
 }
 
 void MainView::selectBand (int b)
@@ -82,8 +163,11 @@ void MainView::selectBand (int b)
     modeSwitch.setAccent (c);
     power.setAccent (c);
 
+    removeButton.setAccent (c);
+
     pills.setSelected (band);
     display.setSelectedBand (band);
+    updateBandControlsEnabled();
     repaint (bottomPanel);
 }
 
@@ -104,6 +188,13 @@ void MainView::tick()
     redoButton.setEnabled (proc.undoManager.canRedo());
     pills.repaint();
 
+    // used bands can change behind our back (undo / redo, automation, state load)
+    if (pills.refreshUsed())
+        layoutBandRow();
+    if (! proc.isBandUsed (band) && proc.getNumUsedBands() > 0)
+        selectFallbackBand();
+    updateBandControlsEnabled();
+
     if (modeSwitch.getIndex() != lastMode)
     {
         lastMode = modeSwitch.getIndex();
@@ -122,9 +213,8 @@ void MainView::resized()
     redoButton.setBounds (1046, 15, 34, 34);
 
     const int bx = bottomPanel.getX(), by = bottomPanel.getY();
-    pills.setBounds (bx + 78, by + row1Y, 150, rowH);
-    power.setBounds (bx + 238, by + row1Y + 1, 28, 28);
-    typeSeg.setBounds (bx + 412, by + row1Y, 330, rowH);
+    layoutBandRow();
+    typeSeg.setBounds (bx + typeX, by + row1Y, typeW, rowH);
     modeSwitch.setBounds (bx + 880, by + row1Y + 2, 50, 26);
 
     for (int k = 0; k < numKnobs; ++k)
@@ -168,7 +258,7 @@ void MainView::paint (juce::Graphics& g)
     g.setColour (theme::textDim);
     g.setFont (fonts::get (12.0f, 2, 0.08f));
     g.drawText ("BAND", bx + 22, by + row1Y, 50, rowH, juce::Justification::centredLeft);
-    g.drawText ("FILTER TYPE", bx + 300, by + row1Y, 104, rowH, juce::Justification::centredRight);
+    g.drawText ("TYPE", bx + typeX - 70, by + row1Y, 62, rowH, juce::Justification::centredRight);
 
     const bool boost = modeSwitch.getIndex() != 0;
     g.setFont (fonts::get (12.5f, 2, 0.06f));
